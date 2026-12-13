@@ -1,5 +1,7 @@
 # 3D Factoryline
 
+Developer handoff: [HANDOFF.md](HANDOFF.md).
+
 LOAR’s Greenwood cast lands on a factory board. Each character that still lacks a body, a rig, or gear becomes a job. The queue runs a few at a time, Tripo calls are throttled on their own, and a headless Blender fit check decides what is allowed to ship.
 
 ## Pitch
