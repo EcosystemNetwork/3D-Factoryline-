@@ -30,7 +30,7 @@ Next.js 15 App Router. UI state for the queue lives in the browser. LOAR reads a
 | Path | Role |
 | --- | --- |
 | `app/page.tsx` | Board. Loads the backlog and renders `FactoryBoard`. |
-| `components/FactoryBoard.tsx` | Queue UI, stage columns, “Run all backlog”, sandbox log stream. |
+| `components/FactoryBoard.tsx` | Queue UI, Sample preview panel, stage columns, “Run sample” (real) / “Demo all” (replay), sandbox log stream. |
 | `components/SiteHeader.tsx` | Board / Gallery / Setup nav. |
 | `components/GalleryBoard.tsx` | Gallery filters and cards. |
 | `components/CharacterStage.tsx` | three.js turntable. |
@@ -38,12 +38,14 @@ Next.js 15 App Router. UI state for the queue lives in the browser. LOAR reads a
 | `app/gallery/page.tsx` | Shipped count plus LOAR bodies. |
 | `app/setup/page.tsx` | Secret **names** and whether each is set. No values. |
 | `lib/backlog.ts` | `entities.list` for universe `0xe9195753dbf2933d6fd2f71227f900af914428dd`. Falls back to `data/loar-snapshot.json`. |
-| `lib/scheduler.ts` | Client queue rules. `scripts/check-queue.ts` asserts the first tick and the drain. |
+| `lib/scheduler.ts` | Client queue rules. `scripts/check-queue.ts` asserts the first tick, the drain, and a sample run that leaves other jobs queued. |
 | `lib/limits.ts` | Concurrency clamps. |
 | `lib/tripo.ts` | Tripo throttle and 429 backoff. |
 | `lib/factory.ts` | One workstream start. Used by `POST /api/live/workstream`. |
-| `lib/sandbox-fit.ts` | Sandbox create, optional Blender apt install, fit check, snapshot. |
-| `app/api/sandbox/fit/route.ts` | SSE log stream for Wren’s sandbox fit check. Requires Cursor app identity. One run at a time. |
+| `lib/sandbox-fit.ts` | `runFitInSandbox`: sandbox create (from `GREENWOOD_SANDBOX_SNAPSHOT` when set, else apt-installs Blender), optional `equip.py`, `fit_check.py`, snapshot. `runWrenFitInSandbox` wraps it for Wren’s stand-in GLB. |
+| `lib/loar-model.ts` | Looks up a character’s GLB on LOAR (rigged first) and downloads it, max 20MB, LOAR file store only. |
+| `app/api/sandbox/fit/route.ts` | SSE log stream. `{}` runs Wren; `{ jobId }` downloads that LOAR character, equips a bow, and fit-checks it. Requires Cursor app identity. Up to `min(MAX_CONCURRENCY, 10)` runs per server instance. |
+| `scripts/run-fit-sandbox.ts` | Same path from the terminal: `node --env-file=.env.local --experimental-strip-types scripts/run-fit-sandbox.ts [entityId]`. Writes `fit-runs/*.json` (gitignored). |
 | `app/api/live/step/route.ts` | One Tripo phase: `generate`, `texture`, `rig`, or `poll`. Identity required. 24 calls/minute cap. |
 | `app/api/live/workstream/route.ts` | Starts one Factory workstream. Identity required. |
 | `app/api/board/route.ts` | Creates up to `MAX_CONCURRENCY` Vercel Board tasks on channel `greenwood`. Identity required. Not called by the board button. |
@@ -51,7 +53,7 @@ Next.js 15 App Router. UI state for the queue lives in the browser. LOAR reads a
 | `app/api/loar/model/route.ts` | Proxies a LOAR GLB from `firebasestorage.googleapis.com` (max 20MB). |
 | `app/api/cron/tick/route.ts` | Daily cron. Returns limits. Does not start jobs. |
 | `app/api/capabilities/route.ts` | Booleans for which integrations have credentials. |
-| `scripts/blender/equip.py` | Parents a bow or sword onto a rigged GLB. |
+| `scripts/blender/equip.py` | Parents a bow or sword onto a rigged GLB. Finds the right hand under UE, Rigify, Mixamo, and LOAR (`R_Hand`) names. |
 | `scripts/blender/fit_check.py` | Fit check, two auto-fixes, `report.json`, contact sheets. |
 | `public/fitcheck/wren/` | Recorded Wren report and renders. |
 | `public/models/wren-under-test.glb` | CC0 Quaternius ranger with a bow. Not a Tripo mesh. See `CREDITS.md`. |
@@ -61,9 +63,12 @@ Next.js 15 App Router. UI state for the queue lives in the browser. LOAR reads a
 
 1. `getBacklog()` calls `GET https://api.loar.fun/trpc/entities.list` (public). A person is a job if they lack a model, a rig, or equipment. Missing model also counts as missing texture.
 2. Jobs that include `model` use stages `generate → texture → rig → equip → fit → ship`. Jobs that already have a model start at `equip`.
-3. **Run all backlog** resets those jobs and calls `tickQueue` on a 420ms timer.
+3. The **Sample preview** panel shows which characters `pickSample` will take before anything runs: Wren first, then the rest in proportion to the backlog (need a body vs gear only, at least one of each), spread across the list so roles vary. `SAMPLE` is capped at 10 (the Hobby sandbox cap).
+   **Run sample** is the real run. It ticks only the sampled jobs and starts a Vercel Sandbox for each one that has a rigged LOAR model (see 5). When it drains, the panel shows each character’s result, main issue, sandbox id, and the final front / side / back renders.
+   **Demo all N** is the demo: it replays the whole backlog with `tickQueue` on a 420ms timer and starts no sandbox. Sampled characters keep their real result. If no sample has finished yet, it asks for confirmation first.
 4. The featured job is Wren Ashby. Her pass/fail comes from `public/fitcheck/wren/report.json`. That file has `"pass": false`, so she becomes **Needs human** and is not shipped.
-5. Every other job that reaches Fit Check becomes `replayed` (“Demo timing only. Not fit-checked, not shipped.”).
+5. Run sample starts a real sandbox for every sampled job that already has a rigged LOAR model (no `model` or `rig` gap), at most `min(MAX_CONCURRENCY, 10)` at once. The LOAR download and sandbox creation retry transient failures; creation uses `Sandbox.getOrCreate` by name, so a retry after a lost response reuses the sandbox instead of failing. Those cards wait at Fit check for the real result: pass ships, fail or error goes to **Needs human**, and the card shows the sandbox id. Stop aborts runs that have not started; ones already running finish on the server.
+   Every other job that reaches Fit Check becomes `replayed` (“Demo timing only. Not fit-checked, not shipped.”).
 6. A separate button, **Run fit check in Vercel Sandbox**, `POST`s `/api/sandbox/fit` and appends SSE log lines. Only a returned sandbox session id changes that card’s backend label.
 
 ### Queue numbers

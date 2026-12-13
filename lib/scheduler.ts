@@ -17,6 +17,22 @@ export type QueueJob = {
   hold: string | null;
 };
 
+/** Outcome of a real sandbox fit check for one job. Jobs without an entry replay demo timing. */
+export type FitOutcome =
+  | { state: "running" }
+  | { state: "pass" }
+  | { state: "fail"; detail: string }
+  | { state: "error"; detail: string };
+
+export type TickOptions = {
+  concurrency: number;
+  tripoMax: number;
+  featuredId: string;
+  featuredPass: boolean;
+  only?: ReadonlySet<string>;
+  fit?: Readonly<Record<string, FitOutcome>>;
+};
+
 export const TRIPO_STAGES: ReadonlySet<Stage> = new Set(["generate", "texture", "rig"]);
 
 export function stagesFor(gaps: Gap[]): Stage[] {
@@ -55,7 +71,7 @@ function onTripo(job: QueueJob): boolean {
 
 export function tickQueue(
   jobs: QueueJob[],
-  opts: { concurrency: number; tripoMax: number; featuredId: string; featuredPass: boolean },
+  opts: TickOptions,
 ): QueueJob[] {
   const next = jobs.map((job) => ({ ...job }));
   const tripoUsed = (except?: QueueJob) => next.filter((job) => job !== except && onTripo(job)).length;
@@ -81,6 +97,22 @@ export function tickQueue(
     if (stage === "fit") {
       if (!job.fitSeen) {
         job.fitSeen = true;
+        continue;
+      }
+      const real = opts.fit?.[job.id];
+      if (real) {
+        if (real.state === "running") {
+          job.hold = "Blender is running in a Vercel Sandbox.";
+        } else if (real.state === "pass") {
+          job.stageIndex += 1;
+          job.hold = null;
+        } else if (real.state === "fail") {
+          job.status = "needs-human";
+          job.hold = `Sandbox fit check failed after 2 auto-fix tries. ${real.detail} Not shipped.`;
+        } else {
+          job.status = "needs-human";
+          job.hold = `Sandbox run did not finish: ${real.detail} Not shipped.`;
+        }
         continue;
       }
       if (job.id === opts.featuredId) {
@@ -119,6 +151,7 @@ export function tickQueue(
   for (const job of next) {
     if (activeCount() >= opts.concurrency) break;
     if (job.status !== "queued") continue;
+    if (opts.only && !opts.only.has(job.id)) continue;
     const first = stagesFor(job.gaps)[0];
     if (first && TRIPO_STAGES.has(first) && tripoUsed() >= opts.tripoMax) continue;
     job.status = "running";
@@ -138,4 +171,45 @@ export function resetJobs(jobs: QueueJob[]): QueueJob[] {
     fitSeen: false,
     hold: null,
   }));
+}
+
+/**
+ * Picks a small sample to run before the whole backlog: the featured job first, then the rest
+ * split in proportion to the backlog (jobs that need a body vs jobs that only need gear),
+ * with at least one of each kind when the backlog has both.
+ */
+export function pickSample(jobs: QueueJob[], size: number, featuredId: string): string[] {
+  const want = Math.max(1, Math.min(jobs.length, Math.floor(size)));
+  const picked: string[] = [];
+  const featured = jobs.find((job) => job.id === featuredId);
+  if (featured) picked.push(featured.id);
+  const rest = jobs.filter((job) => job.id !== featuredId);
+  const body = rest.filter((job) => job.gaps.includes("model"));
+  const gear = rest.filter((job) => !job.gaps.includes("model"));
+  const slots = want - picked.length;
+  if (slots <= 0 || !rest.length) return picked;
+  let bodySlots = Math.round((slots * body.length) / rest.length);
+  if (body.length && gear.length && slots >= 2) bodySlots = Math.min(slots - 1, Math.max(1, bodySlots));
+  bodySlots = Math.min(bodySlots, body.length);
+  const gearSlots = Math.min(slots - bodySlots, gear.length);
+  picked.push(...spread(body, bodySlots + Math.max(0, slots - bodySlots - gearSlots)).map((job) => job.id));
+  picked.push(...spread(gear, gearSlots).map((job) => job.id));
+  return picked;
+}
+
+/**
+ * Takes `count` jobs spread through the list, so a sample spans the whole backlog. Each pick is
+ * nudged one further than the last, so a backlog whose roles repeat on a fixed cycle (Greenwood's
+ * Outlaws go Archer, Brawler, Rogue, Friar, Ranger) still yields a mix instead of one role.
+ */
+function spread<T>(list: T[], count: number): T[] {
+  if (count <= 0) return [];
+  if (count >= list.length) return list.slice();
+  const step = list.length / count;
+  return Array.from({ length: count }, (_, index) => list[Math.min(list.length - 1, Math.floor(index * step) + (index % Math.max(1, Math.floor(step))))]);
+}
+
+/** True when no job in the run (all jobs, or only those in `only`) is queued or active. */
+export function isDrained(jobs: QueueJob[], only?: ReadonlySet<string>): boolean {
+  return jobs.every((job) => (only && !only.has(job.id)) || (job.status !== "queued" && !isActive(job)));
 }

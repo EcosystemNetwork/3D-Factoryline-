@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Writable } from "node:stream";
+import { withRetry } from "./loar-model";
 
 export type SandboxAuth = "token" | "oidc" | "missing";
 
@@ -12,8 +13,12 @@ export type FitRunResult = {
   snapshotId: string | null;
   durationMs: number;
   report: unknown;
+  /** Final attempt's front / side / back renders as PNG data URLs, for previews. */
+  renders: Record<string, string> | null;
   reason: string;
 };
+
+const MAX_RENDER_BYTES = 1_500_000;
 
 type Creds = { token: string; teamId: string; projectId: string };
 
@@ -60,37 +65,59 @@ function lineSink(onLine: (line: string) => void): Writable {
 }
 
 const BLENDER_PACKAGES =
-  "blender libxi6 libxxf86vm1 libxrender1 libgl1 libsm6 libxext6 libxfixes3";
+  "blender python3-numpy libegl1 libegl-mesa0 libgl1-mesa-dri libxi6 libxxf86vm1 libxrender1 libgl1 libsm6 libxext6 libxfixes3";
+
+export type FitJob = {
+  /** Shown in logs and used in the sandbox name. */
+  name: string;
+  /** Rigged character GLB. */
+  glb: Uint8Array;
+  /** Run equip.py first to add a bow. Wren's stand-in GLB already holds one. */
+  equip: boolean;
+};
+
+function slug(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "job";
+}
+
+/** Runs Wren's recorded stand-in GLB, which already holds a bow. */
+export async function runWrenFitInSandbox(onLine: (line: string) => void): Promise<FitRunResult> {
+  const glb = await readFile(path.join(process.cwd(), "public", "models", "wren-under-test.glb"));
+  return runFitInSandbox({ name: "Wren Ashby", glb, equip: false }, onLine);
+}
 
 /**
- * Runs Wren's fit check inside a Vercel Sandbox.
+ * Runs Equip (optional) and Fit check for one character inside a Vercel Sandbox.
  * Access-token auth is token + teamId + projectId passed to Sandbox.create,
  * which the SDK prefers over OIDC. A saved snapshot id skips apt-get.
  * snapshot() stops the VM, so the report is read first.
  */
-export async function runWrenFitInSandbox(onLine: (line: string) => void): Promise<FitRunResult> {
+export async function runFitInSandbox(job: FitJob, onLine: (line: string) => void): Promise<FitRunResult> {
   const started = Date.now();
   const creds = sandboxCredentials();
   const auth = sandboxAuth();
+  const fail = (reason: string, extra: Partial<FitRunResult> = {}): FitRunResult => ({
+    ok: false,
+    backend: "local",
+    sandboxId: null,
+    sandboxName: null,
+    snapshotId: null,
+    durationMs: Date.now() - started,
+    report: null,
+    renders: null,
+    reason,
+    ...extra,
+  });
   if (auth === "missing") {
     onLine("Vercel Sandbox did not start. No access token or OIDC token on this host.");
-    return {
-      ok: false,
-      backend: "local",
-      sandboxId: null,
-      sandboxName: null,
-      snapshotId: null,
-      durationMs: Date.now() - started,
-      report: null,
-      reason: "Sandbox credentials are not set. The fit check on this card is still the local Blender recording.",
-    };
+    return fail("Sandbox credentials are not set. Nothing ran in a sandbox.");
   }
 
   const { Sandbox } = await import("@vercel/sandbox");
   const snapshotId = process.env.GREENWOOD_SANDBOX_SNAPSHOT?.trim();
-  const name = `gf-wren-${Date.now().toString(36)}`;
+  const name = `gf-${slug(job.name)}-${Date.now().toString(36)}`;
   const sink = lineSink((line) => onLine(scrub(line, creds?.token)));
-  let sandbox: Awaited<ReturnType<typeof Sandbox.create>> | undefined;
+  let sandbox: InstanceType<typeof Sandbox> | undefined;
 
   try {
     onLine(snapshotId ? `Creating sandbox ${name} from snapshot ${snapshotId}.` : `Creating sandbox ${name}. Blender is not in the base image, so this boot installs it.`);
@@ -100,17 +127,27 @@ export async function runWrenFitInSandbox(onLine: (line: string) => void): Promi
       timeout: 15 * 60 * 1000,
       ...(creds ?? {}),
     };
-    sandbox = snapshotId
-      ? await Sandbox.create({
-          ...common,
-          networkPolicy: "deny-all",
-          source: { type: "snapshot", snapshotId },
-        })
-      : await Sandbox.create({
-          ...common,
-          networkPolicy: "allow-all",
-        });
+    // getOrCreate by name, so a retry after a lost response picks up the sandbox the first
+    // attempt already made instead of failing with "name already exists".
+    sandbox = await withRetry(
+      "Sandbox create",
+      () =>
+        snapshotId
+          ? Sandbox.getOrCreate({
+              resume: true,
+              ...common,
+              networkPolicy: "deny-all",
+              source: { type: "snapshot", snapshotId },
+            })
+          : Sandbox.getOrCreate({
+              resume: true,
+              ...common,
+              networkPolicy: "allow-all",
+            }),
+      onLine,
+    );
     const sessionId = sandbox.currentSession().sessionId;
+    const onSandbox = { backend: "sandbox" as const, sandboxId: sessionId, sandboxName: name };
     onLine(`Vercel Sandbox ${sessionId} is up (name ${sandbox.name}).`);
 
     if (!snapshotId) {
@@ -124,44 +161,63 @@ export async function runWrenFitInSandbox(onLine: (line: string) => void): Promi
         stderr: sink,
       });
       if (install.exitCode !== 0) {
-        return {
-          ok: false,
-          backend: "sandbox",
-          sandboxId: sessionId,
-          sandboxName: sandbox.name,
-          snapshotId: null,
-          durationMs: Date.now() - started,
-          report: null,
-          reason: `Vercel Sandbox ${sessionId} started, but apt-get blender exited ${install.exitCode}. Fit check did not run.`,
-        };
+        return fail(`Vercel Sandbox ${sessionId} started, but apt-get blender exited ${install.exitCode}. Fit check did not run.`, onSandbox);
       }
     }
 
-    const script = await readFile(path.join(process.cwd(), "scripts", "blender", "fit_check.py"));
-    const glb = await readFile(path.join(process.cwd(), "public", "models", "wren-under-test.glb"));
+    const scripts = path.join(process.cwd(), "scripts", "blender");
     await sandbox.writeFiles([
-      { path: "fit_check.py", content: script },
-      { path: "wren.glb", content: glb },
+      { path: "fit_check.py", content: await readFile(path.join(scripts, "fit_check.py")) },
+      { path: "equip.py", content: await readFile(path.join(scripts, "equip.py")) },
+      { path: "character.glb", content: Buffer.from(job.glb) },
     ]);
-    onLine("Uploaded fit_check.py and the Wren stand-in GLB. Starting blender --background.");
+    onLine(`Uploaded ${job.name} (${Math.round(job.glb.byteLength / 1024)} KB) and the Blender scripts.`);
+
+    let checked = "character.glb";
+    if (job.equip) {
+      onLine("Equip: blender --background equip.py --gear bow");
+      const equip = await sandbox.runCommand({
+        cmd: "blender",
+        args: ["--background", "--python-exit-code", "1", "--python", "equip.py", "--", "--character", "character.glb", "--out", "equipped.glb", "--gear", "bow"],
+        timeoutMs: 3 * 60 * 1000,
+        stdout: sink,
+        stderr: sink,
+      });
+      if (equip.exitCode !== 0) {
+        return fail(`Vercel Sandbox ${sessionId}: Equip exited ${equip.exitCode}. Fit check did not run.`, onSandbox);
+      }
+      checked = "equipped.glb";
+    }
+
+    onLine("Fit check: blender --background fit_check.py");
     const fit = await sandbox.runCommand({
       cmd: "blender",
-      args: ["--background", "--python", "fit_check.py", "--", "--character", "wren.glb", "--out-dir", "fit-out", "--name", "Wren Ashby", "--gear", "bow"],
+      args: [
+        "--background", "--python-exit-code", "1", "--python", "fit_check.py", "--",
+        "--character", checked, "--out-dir", "fit-out", "--name", job.name, "--gear", "bow",
+        "--note", `Live Vercel Sandbox run ${sessionId}.`,
+      ],
       timeoutMs: 8 * 60 * 1000,
       stdout: sink,
       stderr: sink,
     });
     let report: unknown = null;
+    let renders: Record<string, string> | null = null;
     if (fit.exitCode === 0) {
-      const raw = await sandbox.fs.readFile("fit-out/report.json", "utf8");
-      report = JSON.parse(String(raw));
-      onLine("Read fit-out/report.json from the sandbox.");
+      try {
+        const raw = await sandbox.fs.readFile("fit-out/report.json", "utf8");
+        report = JSON.parse(String(raw));
+        onLine("Read fit-out/report.json from the sandbox.");
+        renders = await readRenders(sandbox, report);
+      } catch (error) {
+        onLine(`Blender exited 0 but fit-out/report.json could not be read: ${error instanceof Error ? error.message : String(error)}`);
+      }
     } else {
       onLine(`blender exited ${fit.exitCode}.`);
     }
 
     let madeSnapshot: string | null = snapshotId || null;
-    if (!snapshotId && fit.exitCode === 0) {
+    if (!snapshotId && fit.exitCode === 0 && report) {
       onLine("Saving a snapshot with Blender installed so the next job can skip apt-get. This stops the VM.");
       const snap = await sandbox.snapshot({ expiration: 0 });
       madeSnapshot = snap.snapshotId;
@@ -170,33 +226,46 @@ export async function runWrenFitInSandbox(onLine: (line: string) => void): Promi
     }
 
     const durationMs = Date.now() - started;
-    onLine(`Finished in ${Math.round(durationMs / 1000)}s.`);
+    const seconds = Math.round(durationMs / 1000);
+    onLine(`Finished in ${seconds}s.`);
+    const ok = fit.exitCode === 0 && report !== null;
     return {
-      ok: fit.exitCode === 0,
-      backend: "sandbox",
-      sandboxId: sessionId,
-      sandboxName: name,
+      ok,
+      ...onSandbox,
       snapshotId: madeSnapshot,
       durationMs,
       report,
-      reason: fit.exitCode === 0
-        ? `Vercel Sandbox ${sessionId} ran Blender in ${Math.round(durationMs / 1000)}s.`
-        : `Vercel Sandbox ${sessionId} ran, and Blender exited ${fit.exitCode}.`,
+      renders,
+      reason: ok
+        ? `Vercel Sandbox ${sessionId} ran Blender in ${seconds}s.`
+        : `Vercel Sandbox ${sessionId} ran, and the fit check did not produce a report (Blender exited ${fit.exitCode}).`,
     };
   } catch (error) {
     const message = scrub(error instanceof Error ? error.message : "Sandbox call failed", creds?.token);
     onLine(message);
-    return {
-      ok: false,
-      backend: "local",
-      sandboxId: null,
-      sandboxName: null,
-      snapshotId: null,
-      durationMs: Date.now() - started,
-      report: null,
-      reason: message,
-    };
+    return fail(message);
   } finally {
     await sandbox?.stop().catch(() => undefined);
   }
+}
+
+/** Reads the last attempt's renders out of the sandbox. Missing or oversized files are skipped. */
+async function readRenders(
+  sandbox: { fs: { readFile(path: string): Promise<Buffer> } },
+  report: unknown,
+): Promise<Record<string, string> | null> {
+  const attempts = (report as { attempts?: Array<{ renders?: Record<string, string> }> } | null)?.attempts;
+  const files = attempts?.[attempts.length - 1]?.renders;
+  if (!files) return null;
+  const out: Record<string, string> = {};
+  for (const [view, file] of Object.entries(files)) {
+    if (!/^[\w.-]+\.png$/.test(file)) continue;
+    try {
+      const png = await sandbox.fs.readFile(`fit-out/${file}`);
+      if (png.byteLength <= MAX_RENDER_BYTES) out[view] = `data:image/png;base64,${png.toString("base64")}`;
+    } catch {
+      // A missing render does not fail the run.
+    }
+  }
+  return Object.keys(out).length ? out : null;
 }

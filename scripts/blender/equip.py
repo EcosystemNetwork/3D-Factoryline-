@@ -71,17 +71,15 @@ def pick_bone(armature, gear: str, requested: str) -> str:
     names = {bone.name for bone in armature.data.bones}
     if requested and requested in names:
         return requested
-    if gear == "bow":
-        candidates = ["hand_r", "Hand_R", "Palm.R", "mixamorig:RightHand", "RightHand"]
-    else:
-        candidates = ["hand_r", "Hand_R", "Palm.R", "mixamorig:RightHand", "RightHand"]
+    candidates = ["hand_r", "Hand_R", "Palm.R", "mixamorig:RightHand", "RightHand", "R_Hand"]
     for name in candidates:
         if name in names:
             return name
-    # Last resort: any bone whose name mentions a hand.
+    # Last resort: any right-hand bone, whatever the rig's naming style.
     for bone in armature.data.bones:
-        lowered = bone.name.lower()
-        if "hand" in lowered and lowered.endswith("r"):
+        key = bone.name.split(":")[-1].lower()
+        right = key.startswith(("r_", "r.", "right")) or key.endswith(("_r", ".r", "right"))
+        if right and ("hand" in key or "palm" in key) and "twist" not in key:
             return bone.name
     raise SystemExit(
         "No hand bone found. Expected hand_r or Palm.R. Bones: "

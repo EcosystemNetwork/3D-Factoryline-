@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Backlog, Limits } from "@/lib/types";
-import { counts, resetJobs, stageOf, stagesFor, tickQueue, type QueueJob, type Stage } from "@/lib/scheduler";
+import { counts, isDrained, pickSample, resetJobs, stageOf, stagesFor, tickQueue, type FitOutcome, type QueueJob, type Stage, type TickOptions } from "@/lib/scheduler";
 
 type FitAttempt = {
   try: number;
@@ -57,8 +57,17 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
   const [backends, setBackends] = useState<Record<string, string>>({});
   const [liveLog, setLiveLog] = useState<string[]>([]);
   const [sandboxBusy, setSandboxBusy] = useState(false);
+  const sampleMax = Math.max(1, Math.min(backlog.jobs.length, limits.sandboxHobbyCap));
+  const [sampleSize, setSampleSize] = useState(() => Math.min(6, sampleMax));
+  const [sampleIds, setSampleIds] = useState<ReadonlySet<string> | null>(null);
+  const [sampleSummary, setSampleSummary] = useState<string | null>(null);
+  /** True while Run sample is the active run; false for Run all (demo replay of the whole backlog). */
+  const [sampleRunning, setSampleRunning] = useState(false);
+  const [fit, setFit] = useState<Record<string, FitOutcome>>({});
+  const [results, setResults] = useState<Record<string, SandboxResult>>({});
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
+  const runRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     fetch("/fitcheck/wren/report.json")
@@ -67,14 +76,16 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
       .catch(() => setReport(null));
   }, []);
 
-  const opts = useMemo(
+  const opts = useMemo<TickOptions>(
     () => ({
       concurrency,
       tripoMax: limits.tripoMaxConcurrent,
       featuredId,
       featuredPass: Boolean(report?.pass),
+      only: sampleRunning && sampleIds ? sampleIds : undefined,
+      fit,
     }),
-    [concurrency, limits.tripoMaxConcurrent, featuredId, report?.pass],
+    [concurrency, limits.tripoMaxConcurrent, featuredId, report?.pass, sampleIds, sampleRunning, fit],
   );
 
   useEffect(() => {
@@ -82,8 +93,16 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
     const id = window.setInterval(() => {
       const next = tickQueue(jobsRef.current, opts);
       setJobs(next);
-      const tally = counts(next);
-      if (tally.running === 0 && tally.queued === 0) setActive(false);
+      if (!isDrained(next, opts.only)) return;
+      setActive(false);
+      if (opts.only) {
+        const only = opts.only;
+        const ran = counts(next.filter((job) => only.has(job.id)));
+        const real = [...only].filter((id) => opts.fit?.[id]).length;
+        setSampleSummary(
+          `Sample of ${only.size}: ${ran.passed} shipped, ${ran.needsHuman} need a human, ${ran.replayed} not shipped (demo timing only). ${real} ran Blender in Vercel Sandbox.`,
+        );
+      }
     }, 420);
     return () => window.clearInterval(id);
   }, [active, opts]);
@@ -91,15 +110,73 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
   const tally = counts(jobs);
   const selected = jobs.find((job) => job.id === selectedId) ?? jobs[0];
   const needsModel = backlog.jobs.filter((job) => job.gaps.includes("model")).length;
+  const sandboxCap = Math.min(concurrency, limits.sandboxHobbyCap);
+  const previewIds = useMemo(
+    () => (sampleIds ? [...sampleIds] : pickSample(jobs, sampleSize, featuredId)),
+    // The pick depends on job ids and gaps, not on status, so a running queue does not reshuffle it.
+    [sampleIds, sampleSize, featuredId, jobs.length],
+  );
 
-  function runAll() {
+  /** Jobs that can run Equip + Fit for real: they already have a rigged LOAR model. */
+  function canRunReal(job: QueueJob): boolean {
+    return !job.gaps.includes("model") && !job.gaps.includes("rig");
+  }
+
+  /** Starts real sandbox fit checks for these jobs, at most sandboxCap at once. */
+  function startSandboxRuns(ids: string[]) {
+    runRef.current?.abort();
+    const controller = new AbortController();
+    runRef.current = controller;
+    const real = jobsRef.current.filter((job) => ids.includes(job.id) && canRunReal(job));
+    setFit(Object.fromEntries(real.map((job) => [job.id, { state: "running" } as FitOutcome])));
+    if (!real.length) return;
+    setLiveLog([`Starting ${real.length} Vercel Sandbox fit checks, ${sandboxCap} at a time.`]);
+    const queue = [...real];
+    const worker = async () => {
+      for (let job = queue.shift(); job && !controller.signal.aborted; job = queue.shift()) {
+        const current = job;
+        const prefix = current.name.replace(/\s*\(.*\)$/, "");
+        setBackends((map) => ({ ...map, [current.id]: "Vercel Sandbox starting…" }));
+        const result = await streamFit(current.id, (line) => setLiveLog((log) => [...log, `${prefix}: ${line}`].slice(-120)), controller.signal);
+        const outcome = outcomeOf(result);
+        setFit((map) => ({ ...map, [current.id]: outcome }));
+        setResults((map) => ({ ...map, [current.id]: result }));
+        setBackends((map) => ({ ...map, [current.id]: backendLabel(result) }));
+      }
+    };
+    void Promise.all(Array.from({ length: Math.min(sandboxCap, real.length) }, worker));
+  }
+
+  function runSample() {
     const reset = resetJobs(jobsRef.current);
-    setJobs(tickQueue(reset, opts));
+    const only = new Set(pickSample(reset, sampleSize, featuredId));
+    setSampleIds(only);
+    setSampleSummary(null);
+    setBackends({});
+    setResults({});
+    setSampleRunning(true);
+    startSandboxRuns([...only]);
+    setJobs(tickQueue(reset, { ...opts, only, fit: {} }));
+    setActive(true);
+  }
+
+  /** Demo replay of the whole backlog. Starts no sandbox; sampled characters keep their real result. */
+  function runAll() {
+    const all = jobsRef.current;
+    if (!sampleSummary && !window.confirm(`No sample has run yet. Replay all ${all.length} jobs as the demo anyway?`)) return;
+    const reset = resetJobs(all);
+    setSampleRunning(false);
+    setJobs(tickQueue(reset, { ...opts, only: undefined }));
     setActive(true);
   }
 
   function stop() {
     setActive(false);
+    if (runRef.current) {
+      runRef.current.abort();
+      runRef.current = null;
+      setLiveLog((log) => [...log, "Stopped. No new sandboxes start. Ones already running finish on the server."]);
+    }
   }
 
   async function runSandbox(jobId: string) {
@@ -108,48 +185,10 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
     setLiveLog(["Starting Vercel Sandbox…"]);
     setSelectedId(jobId);
     try {
-      const response = await fetch("/api/sandbox/fit", { method: "POST" });
-      if (!response.ok || !response.body) {
-        const text = await response.text();
-        setLiveLog((lines) => [...lines, text || `Sandbox route returned ${response.status}.`]);
-        return;
-      }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        buffer += decoder.decode(chunk.value, { stream: true });
-        const events = buffer.split("\n\n");
-        buffer = events.pop() ?? "";
-        for (const event of events) {
-          const data = event.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice(6)).join("");
-          if (!data) continue;
-          const parsed = JSON.parse(data) as {
-            type?: string;
-            line?: string;
-            result?: { ok?: boolean; backend?: string; sandboxId?: string | null; durationMs?: number; reason?: string; report?: FitReport | null };
-          };
-          if (parsed.type === "log" && parsed.line) {
-            setLiveLog((lines) => [...lines, parsed.line as string].slice(-80));
-          }
-          if (parsed.type === "done" && parsed.result) {
-            const result = parsed.result;
-            if (result.backend === "sandbox" && result.sandboxId) {
-              const seconds = Math.round((result.durationMs ?? 0) / 1000);
-              setBackends((current) => ({ ...current, [jobId]: `Vercel Sandbox ${result.sandboxId} · ${seconds}s` }));
-            } else {
-              setBackends((current) => ({ ...current, [jobId]: "local" }));
-            }
-            if (result.report && Array.isArray(result.report.attempts)) setReport(result.report);
-            if (result.reason) setLiveLog((lines) => [...lines, result.reason as string].slice(-80));
-          }
-        }
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Sandbox stream failed";
-      setLiveLog((lines) => [...lines, message]);
+      const result = await streamFit(null, (line) => setLiveLog((lines) => [...lines, line].slice(-80)));
+      setBackends((current) => ({ ...current, [jobId]: backendLabel(result) }));
+      const fitReport = result.report as FitReport | null;
+      if (fitReport && Array.isArray(fitReport.attempts)) setReport(fitReport);
     } finally {
       setSandboxBusy(false);
     }
@@ -181,9 +220,11 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
   const telemetry = [
     `local: Running ${tally.running} / queued ${tally.queued}. Tripo lane ${tally.tripo}/${limits.tripoMaxConcurrent}.`,
     tally.needsHuman ? `local: ${tally.needsHuman} fit check needs a human. Those cards are not shipped.` : "local: no fit check is waiting on a person.",
+    sampleRunning && sampleIds && active ? `local: sample run, ${sampleIds.size} of ${jobs.length} jobs. The rest stay queued.` : null,
+    sampleSummary ? `local: ${sampleSummary}` : null,
     backlog.warning ? `local: ${backlog.warning}` : `local: backlog source ${backlog.source} LOAR entities.list.`,
     ...liveLog,
-  ];
+  ].filter((line): line is string => !!line);
 
   return (
     <>
@@ -211,10 +252,25 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
           <button className="ghost" type="button" onClick={() => setShowPrompt((value) => !value)}>
             + New Character
           </button>
-          <button className="gold" type="button" onClick={runAll}>
-            Run all backlog
+          <label className="mono">
+            SAMPLE{" "}
+            <input
+              className="field"
+              style={{ width: 64 }}
+              type="number"
+              min={1}
+              max={sampleMax}
+              value={sampleSize}
+              onChange={(event) => setSampleSize(Math.min(sampleMax, Math.max(1, Number(event.target.value) || 1)))}
+            />
+          </label>
+          <button className="gold" type="button" onClick={runSample} disabled={active} title="Real run: Blender in Vercel Sandbox for sampled characters that have a rigged LOAR model.">
+            Run sample
           </button>
-          <button className="ghost" type="button" onClick={stop} disabled={!active}>
+          <button className="ghost" type="button" onClick={runAll} disabled={active} title="Demo replay of the whole backlog. Starts no sandbox.">
+            Demo all {jobs.length}
+          </button>
+          <button className="ghost" type="button" onClick={stop} disabled={!active && !runRef.current}>
             Stop
           </button>
         </div>
@@ -229,9 +285,24 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
         </div>
         <div className="chip mono">Running {tally.running} / queued {tally.queued}</div>
       </div>
+      {sampleSummary ? (
+        <p className="mono" style={{ marginTop: 0 }}>
+          {sampleSummary}
+        </p>
+      ) : null}
       <p className="mono" style={{ color: "rgba(244,241,232,0.7)", marginTop: 0 }}>
         {needsModel} need a body. {backlog.jobs.length - needsModel} need gear. Tripo starts are {limits.tripoMinIntervalMs}ms apart. Demo cards stay local until a sandbox run returns an id.
       </p>
+      <SamplePreview
+        jobs={previewIds.map((id) => jobs.find((job) => job.id === id)).filter((job): job is QueueJob => !!job)}
+        started={!!sampleIds}
+        canRunReal={canRunReal}
+        featuredId={featuredId}
+        fit={fit}
+        results={results}
+        selectedId={selected?.id ?? null}
+        onSelect={setSelectedId}
+      />
       <section className="columns">
         {columns.map((column) => {
           const inColumn = jobs.filter((job) => columnFor(job) === column);
@@ -278,6 +349,179 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
         <pre className="logline">{telemetry.join("\n")}</pre>
       </section>
     </>
+  );
+}
+
+type SandboxResult = {
+  ok: boolean;
+  backend: string;
+  sandboxId: string | null;
+  durationMs: number;
+  reason: string;
+  report: unknown;
+  renders?: Record<string, string> | null;
+};
+
+/** POSTs /api/sandbox/fit (Wren when jobId is null) and reads its server-sent events until the final result. */
+async function streamFit(jobId: string | null, onLine: (line: string) => void, signal?: AbortSignal): Promise<SandboxResult> {
+  const failed = (reason: string): SandboxResult => ({ ok: false, backend: "local", sandboxId: null, durationMs: 0, reason, report: null });
+  try {
+    const response = await fetch("/api/sandbox/fit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(jobId ? { jobId } : {}),
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      const text = await response.text();
+      onLine(text || `Sandbox route returned ${response.status}.`);
+      return failed(text || `Sandbox route returned ${response.status}.`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let result: SandboxResult | null = null;
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      const events = buffer.split("\n\n");
+      buffer = events.pop() ?? "";
+      for (const event of events) {
+        const data = event.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice(6)).join("");
+        if (!data) continue;
+        const parsed = JSON.parse(data) as { type?: string; line?: string; result?: SandboxResult };
+        if (parsed.type === "log" && parsed.line) onLine(parsed.line);
+        if (parsed.type === "done" && parsed.result) {
+          result = parsed.result;
+          if (result.reason) onLine(result.reason);
+        }
+      }
+    }
+    return result ?? failed("Sandbox stream ended without a result.");
+  } catch (error) {
+    const message = signal?.aborted ? "Stopped before this sandbox finished." : error instanceof Error ? error.message : "Sandbox stream failed";
+    onLine(message);
+    return failed(message);
+  }
+}
+
+function outcomeOf(result: SandboxResult): FitOutcome {
+  const report = result.report as FitReport | null;
+  if (!result.ok || !report) return { state: "error", detail: result.reason };
+  if (report.pass) return { state: "pass" };
+  const last = report.attempts[report.attempts.length - 1];
+  return { state: "fail", detail: last?.issues[0] ?? "" };
+}
+
+function backendLabel(result: SandboxResult): string {
+  if (result.backend !== "sandbox" || !result.sandboxId) return "local";
+  return `Vercel Sandbox ${result.sandboxId} · ${Math.round(result.durationMs / 1000)}s`;
+}
+
+function SamplePreview({
+  jobs,
+  started,
+  canRunReal,
+  featuredId,
+  fit,
+  results,
+  selectedId,
+  onSelect,
+}: {
+  jobs: QueueJob[];
+  started: boolean;
+  canRunReal: (job: QueueJob) => boolean;
+  featuredId: string;
+  fit: Record<string, FitOutcome>;
+  results: Record<string, SandboxResult>;
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const real = jobs.filter(canRunReal).length;
+  return (
+    <section className="sample">
+      <div className="sample-h">
+        <h2>{started ? "Sample run" : "Sample preview"}</h2>
+        <span className="mono">
+          {jobs.length} characters · {real} run Blender in Vercel Sandbox · {jobs.length - real} replay demo timing
+          {started ? "" : " · nothing has started"}
+        </span>
+      </div>
+      <div className="sample-grid">
+        {jobs.map((job) => {
+          const isReal = canRunReal(job);
+          const outcome = fit[job.id];
+          const result = results[job.id];
+          const report = result?.report as FitReport | null | undefined;
+          const last = report?.attempts[report.attempts.length - 1];
+          const overlap = last ? Math.max(0, ...Object.values(last.poses)) : null;
+          const plan = isReal
+            ? "Equip bow → Fit check in Vercel Sandbox"
+            : job.id === featuredId
+              ? "Featured: recorded fit check"
+              : job.gaps.includes("model")
+                ? "Needs a body from Tripo · demo replay"
+                : "No rig on LOAR · demo replay";
+          const [label, kind] = !started
+            ? ["Not started", ""]
+            : outcome?.state === "running"
+              ? ["Blender running", "run"]
+              : outcome?.state === "pass"
+                ? ["Passed", "ok"]
+                : outcome?.state === "fail"
+                  ? ["Needs human", "human"]
+                  : outcome?.state === "error"
+                    ? ["Run failed", "bad"]
+                    : job.status === "needs-human"
+                      ? ["Needs human", "human"]
+                      : job.status === "replayed"
+                        ? ["Demo only", ""]
+                        : job.status === "queued"
+                          ? ["Queued", ""]
+                          : ["Replaying", "run"];
+          return (
+            <button
+              key={job.id}
+              type="button"
+              className={job.id === selectedId ? "sample-tile selected" : "sample-tile"}
+              onClick={() => onSelect(job.id)}
+            >
+              <div className="sample-top">
+                {job.imageUrl ? <img src={job.imageUrl} alt="" /> : <span className="ph">{job.name.slice(0, 1)}</span>}
+                <div>
+                  <h3>{job.name}</h3>
+                  <p className={isReal ? "plan real" : "plan"}>{plan}</p>
+                  <span className={`pill ${kind}`}>{label}</span>
+                </div>
+              </div>
+              {result?.renders ? (
+                <div className="sample-shots">
+                  {(["front", "side", "back"] as const).map((view) =>
+                    result.renders?.[view] ? <img key={view} src={result.renders[view]} alt={`${job.name} ${view} render`} /> : null,
+                  )}
+                </div>
+              ) : outcome?.state === "running" ? (
+                <div className="sample-shots waiting">Renders appear when Blender finishes.</div>
+              ) : null}
+              {last ? (
+                <p className="sample-note">
+                  Try {last.try}: {last.pass ? "no overlap" : `${overlap} overlapping triangle pairs`} · gear on {last.gear.bone ?? "nothing"}
+                  {last.issues[0] ? <><br />{last.issues[0]}</> : null}
+                </p>
+              ) : outcome && outcome.state === "error" ? (
+                <p className="sample-note">{outcome.detail}</p>
+              ) : null}
+              {result?.sandboxId ? (
+                <p className="backend">
+                  {result.sandboxId} · {Math.round(result.durationMs / 1000)}s
+                </p>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 

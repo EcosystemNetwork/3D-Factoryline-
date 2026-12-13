@@ -37,7 +37,41 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--name", default="Character")
     parser.add_argument("--gear", default="bow")
+    parser.add_argument("--note", default="Headless Blender run of scripts/blender/fit_check.py.")
     return parser.parse_args(argv)
+
+
+# Rigs name bones differently: hand_r (UE), Palm.R (Rigify), mixamorig:RightHand (Mixamo), R_Hand (LOAR).
+def bone_key(name: str) -> str:
+    return name.split(":")[-1].lower()
+
+
+def bone_side(name: str) -> str | None:
+    key = bone_key(name)
+    if key.startswith(("r_", "r.", "right")) or key.endswith(("_r", ".r", "right")):
+        return "r"
+    if key.startswith(("l_", "l.", "left")) or key.endswith(("_l", ".l", "left")):
+        return "l"
+    return None
+
+
+def is_hand_bone(name: str) -> bool:
+    key = bone_key(name)
+    return ("hand" in key or "palm" in key) and "twist" not in key and bone_side(name) is not None
+
+
+def is_upperarm_bone(name: str) -> bool:
+    key = bone_key(name).replace("_", "").replace(".", "")
+    if "twist" in key or bone_side(name) is None:
+        return False
+    return "upperarm" in key or key in {"rightarm", "leftarm"}
+
+
+BACK_BONES = ("spine_03", "spine_02", "Torso", "Spine02", "Spine2", "mixamorig:Spine2", "Spine01", "Spine1", "mixamorig:Spine1", "Spine")
+
+
+def is_back_bone(name: str) -> bool:
+    return name in BACK_BONES
 
 
 def clear_scene() -> None:
@@ -140,13 +174,13 @@ def clear_pose(armature: bpy.types.Object) -> None:
 
 def pose_arms_up(armature: bpy.types.Object) -> None:
     clear_pose(armature)
-    for name in ("upperarm_l", "upperarm_r", "UpperArm.L", "UpperArm.R"):
-        bone = armature.pose.bones.get(name)
-        if bone is None:
+    for bone in armature.pose.bones:
+        name = bone.name
+        if not is_upperarm_bone(name):
             continue
         bone.rotation_mode = "XYZ"
         # Raise the upper arm. Sign differs by side; both go overhead.
-        lift = -2.4 if name.endswith("l") or name.endswith(".L") else 2.4
+        lift = -2.4 if bone_side(name) == "l" else 2.4
         bone.rotation_euler = Euler((0.0, lift, 0.0))
     bpy.context.view_layer.update()
 
@@ -290,7 +324,7 @@ def pose_score(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature:
 
 def reparent_upright(gear: bpy.types.Object, armature: bpy.types.Object, bodies: list[bpy.types.Object]) -> str:
     bone_name = next(
-        (name for name in ("spine_03", "spine_02", "Torso", "Spine") if name in armature.data.bones),
+        (name for name in BACK_BONES if name in armature.data.bones),
         None,
     )
     if bone_name is None:
@@ -338,15 +372,16 @@ def evaluate(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature: b
     if rest:
         issues.append(f"Idle pose: bow intersects the body ({rest} triangle pairs, BVH overlap).")
     metrics = gear_metrics(gear)
-    if metrics["bone"] not in {"hand_r", "hand_l", "spine_03", "spine_02", "Palm.R", "Palm.L"}:
+    bone = metrics["bone"] or ""
+    if not (is_hand_bone(bone) or is_back_bone(bone)):
         issues.append(
-            f"Gear bone is {metrics['bone'] or 'unparented'}; a bow belongs on a hand or the back (spine_02 / spine_03)."
+            f"Gear bone is {bone or 'unparented'}; a bow belongs on a hand or a spine bone."
         )
     if not (0.55 <= metrics["longestM"] <= 1.45):
         issues.append(f"Gear length is {metrics['longestM']}m; expected a bow between 0.55m and 1.45m.")
-    if metrics["upDot"] < 0.75 and metrics["bone"] in {"spine_03", "spine_02"}:
+    if metrics["upDot"] < 0.75 and is_back_bone(bone):
         issues.append(f"Bow on the back is not upright (vertical alignment {metrics['upDot']}).")
-    if metrics["bone"] in {"hand_r", "hand_l", "Palm.R", "Palm.L"} and rest > 0:
+    if is_hand_bone(bone) and rest > 0:
         issues.append("Bow is parented to the hand but its mesh passes through the torso. Orientation is wrong.")
 
     pose_arms_up(armature)
@@ -436,7 +471,7 @@ def main() -> None:
         "ship": passed,
         "attempts": attempts,
         "glb": shipped,
-        "note": "Recorded headless Blender run. A live Vercel Sandbox run uses this same script.",
+        "note": args.note,
     }
     (out_dir / "report.json").write_text(json.dumps(payload, indent=2))
     print("FIT report", "PASS" if passed else "NEEDS HUMAN")
