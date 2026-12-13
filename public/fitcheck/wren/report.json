@@ -1,0 +1,107 @@
+{
+  "character": "Wren Ashby",
+  "gear": "bow",
+  "source": "blender-fit-check",
+  "script": "scripts/blender/fit_check.py",
+  "pass": false,
+  "needsHuman": true,
+  "ship": false,
+  "attempts": [
+    {
+      "try": 1,
+      "pass": false,
+      "issues": [
+        "Idle pose: bow intersects the body (124 triangle pairs, BVH overlap).",
+        "Bow is parented to the hand but its mesh passes through the torso. Orientation is wrong.",
+        "Arms-up pose: overlap grows to 124 triangle pairs.",
+        "Walk frame (Jog_Fwd_Loop_CHAR_ARM): overlap is 122 triangle pairs."
+      ],
+      "poses": {
+        "idle": 124,
+        "armsUp": 124,
+        "walk": 122
+      },
+      "gear": {
+        "bone": "hand_r",
+        "longestM": 1.136,
+        "upDot": 0.985,
+        "center": [
+          -0.746,
+          0.045,
+          1.475
+        ]
+      },
+      "fixesApplied": [],
+      "renders": {
+        "front": "try1-front.png",
+        "side": "try1-side.png",
+        "back": "try1-back.png"
+      }
+    },
+    {
+      "try": 2,
+      "pass": false,
+      "issues": [
+        "Idle pose: bow intersects the body (24 triangle pairs, BVH overlap).",
+        "Arms-up pose: overlap grows to 24 triangle pairs."
+      ],
+      "poses": {
+        "idle": 24,
+        "armsUp": 24,
+        "walk": 0
+      },
+      "gear": {
+        "bone": "spine_03",
+        "longestM": 1.15,
+        "upDot": 1.0,
+        "center": [
+          0.0,
+          0.333,
+          1.431
+        ]
+      },
+      "fixesApplied": [
+        "re-parented gear to spine_03 and stood it upright (radius 0.34m, yaw 90\u00b0, idle 26 / arms 26 / walk 21)"
+      ],
+      "renders": {
+        "front": "try2-front.png",
+        "side": "try2-side.png",
+        "back": "try2-back.png"
+      }
+    },
+    {
+      "try": 3,
+      "pass": false,
+      "issues": [
+        "Idle pose: bow intersects the body (14 triangle pairs, BVH overlap).",
+        "Arms-up pose: overlap grows to 14 triangle pairs."
+      ],
+      "poses": {
+        "idle": 14,
+        "armsUp": 14,
+        "walk": 0
+      },
+      "gear": {
+        "bone": "spine_03",
+        "longestM": 1.15,
+        "upDot": 1.0,
+        "center": [
+          0.032,
+          0.49,
+          1.431
+        ]
+      },
+      "fixesApplied": [
+        "re-parented gear to spine_03 and stood it upright (radius 0.34m, yaw 90\u00b0, idle 26 / arms 26 / walk 21)",
+        "offset gear 0.16m along the body normal (0.20, 0.98)"
+      ],
+      "renders": {
+        "front": "try3-front.png",
+        "side": "try3-side.png",
+        "back": "try3-back.png"
+      }
+    }
+  ],
+  "glb": null,
+  "note": "Recorded headless Blender run. A live Vercel Sandbox run uses this same script."
+}

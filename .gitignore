@@ -1,0 +1,10 @@
+node_modules
+.next
+tsconfig.tsbuildinfo
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

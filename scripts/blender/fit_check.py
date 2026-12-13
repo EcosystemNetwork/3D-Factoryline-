@@ -1,0 +1,446 @@
+"""Fit Check — headless outfit and gear QA for Greenwood.
+
+Run after Equip, before Ship:
+
+  blender --background --python fit_check.py -- \\
+    --character equipped.glb --out-dir ./fit-out --name "Wren Ashby"
+
+Checks, in the character's rest pose and in two extra poses:
+  1. BVH triangle overlap between gear and the body
+  2. Gear bone, scale, and whether the bow's long axis is upright
+  3. The same overlap after an arms-up pose and a walk frame
+
+On failure the script auto-fixes at most twice (push the gear out along the
+nearest body normal, then re-parent it to the back bone) and re-checks.
+A passing run writes equipped-pass.glb. A failing run writes needs-human and
+does not emit a shippable GLB.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+
+import bpy
+from mathutils import Euler, Matrix, Vector
+from mathutils.bvhtree import BVHTree
+
+
+def parse_args() -> argparse.Namespace:
+    argv = sys.argv
+    argv = argv[argv.index("--") + 1 :] if "--" in argv else []
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--character", required=True)
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--name", default="Character")
+    parser.add_argument("--gear", default="bow")
+    return parser.parse_args(argv)
+
+
+def clear_scene() -> None:
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def mesh_world_bvh(obj: bpy.types.Object) -> BVHTree:
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    mesh.transform(evaluated.matrix_world)
+    polygons = [tuple(poly.vertices) for poly in mesh.polygons]
+    vertices = [vert.co.copy() for vert in mesh.vertices]
+    tree = BVHTree.FromPolygons(vertices, polygons)
+    evaluated.to_mesh_clear()
+    return tree
+
+
+def find_armature() -> bpy.types.Object:
+    arms = [obj for obj in bpy.data.objects if obj.type == "ARMATURE"]
+    if not arms:
+        raise SystemExit("Fit check found no armature.")
+    return max(arms, key=lambda arm: len(arm.data.bones))
+
+
+def is_gear(obj: bpy.types.Object) -> bool:
+    if obj.type != "MESH":
+        return False
+    name = obj.name.lower()
+    if name.startswith("greenwood") or "bow" in name or "sword" in name:
+        return True
+    return obj.parent_type == "BONE" and not any(
+        mod.type == "ARMATURE" for mod in obj.modifiers
+    )
+
+
+def body_meshes(gear: set[str]) -> list[bpy.types.Object]:
+    return [
+        obj
+        for obj in bpy.data.objects
+        if obj.type == "MESH" and obj.name not in gear and "greenwood" not in obj.name.lower()
+    ]
+
+
+def overlap_count(gear_obj: bpy.types.Object, bodies: list[bpy.types.Object]) -> int:
+    gear_tree = mesh_world_bvh(gear_obj)
+    total = 0
+    for body in bodies:
+        if not body.data or not body.data.polygons:
+            continue
+        total += len(gear_tree.overlap(mesh_world_bvh(body)))
+    return total
+
+
+def combined_body_bvh(bodies: list[bpy.types.Object]) -> BVHTree:
+    verts: list[Vector] = []
+    polys: list[tuple] = []
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for body in bodies:
+        evaluated = body.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        mesh.transform(evaluated.matrix_world)
+        base = len(verts)
+        verts.extend(vert.co.copy() for vert in mesh.vertices)
+        polys.extend(tuple(base + index for index in poly.vertices) for poly in mesh.polygons)
+        evaluated.to_mesh_clear()
+    return BVHTree.FromPolygons(verts, polys)
+
+
+def gear_metrics(obj: bpy.types.Object) -> dict:
+    low = Vector((1e9, 1e9, 1e9))
+    high = Vector((-1e9, -1e9, -1e9))
+    for corner in obj.bound_box:
+        world = obj.matrix_world @ Vector(corner)
+        for axis in range(3):
+            low[axis] = min(low[axis], world[axis])
+            high[axis] = max(high[axis], world[axis])
+    size = high - low
+    longest = max(size.x, size.y, size.z)
+    up = (obj.matrix_world.to_3x3() @ Vector((0, 0, 1))).normalized()
+    return {
+        "bone": obj.parent_bone if obj.parent_type == "BONE" else None,
+        "longestM": round(longest, 3),
+        "upDot": round(abs(up.z), 3),
+        "center": [round((low[i] + high[i]) / 2, 3) for i in range(3)],
+    }
+
+
+def clear_pose(armature: bpy.types.Object) -> None:
+    if armature.animation_data:
+        armature.animation_data.action = None
+    for bone in armature.pose.bones:
+        bone.location = (0, 0, 0)
+        bone.scale = (1, 1, 1)
+        bone.rotation_mode = "QUATERNION"
+        bone.rotation_quaternion = (1, 0, 0, 0)
+    bpy.context.scene.frame_set(1)
+    bpy.context.view_layer.update()
+
+
+def pose_arms_up(armature: bpy.types.Object) -> None:
+    clear_pose(armature)
+    for name in ("upperarm_l", "upperarm_r", "UpperArm.L", "UpperArm.R"):
+        bone = armature.pose.bones.get(name)
+        if bone is None:
+            continue
+        bone.rotation_mode = "XYZ"
+        # Raise the upper arm. Sign differs by side; both go overhead.
+        lift = -2.4 if name.endswith("l") or name.endswith(".L") else 2.4
+        bone.rotation_euler = Euler((0.0, lift, 0.0))
+    bpy.context.view_layer.update()
+
+
+def pose_walk(armature: bpy.types.Object) -> str:
+    clear_pose(armature)
+    action = None
+    for candidate in bpy.data.actions:
+        lowered = candidate.name.lower()
+        if "walk" in lowered or "jog" in lowered:
+            action = candidate
+            break
+    if action is None or armature.animation_data is None and action is None:
+        return "no walk clip on this rig"
+    if armature.animation_data is None:
+        armature.animation_data_create()
+    armature.animation_data.action = action
+    start, end = action.frame_range
+    bpy.context.scene.frame_set(int(start + (end - start) * 0.35))
+    bpy.context.view_layer.update()
+    return action.name
+
+
+def facing_direction(armature: bpy.types.Object) -> Vector:
+    eyes = next(
+        (obj for obj in bpy.data.objects if obj.type == "MESH" and "eye" in obj.name.lower()),
+        None,
+    )
+    head = armature.pose.bones.get("Head") or armature.pose.bones.get("head")
+    if eyes and head:
+        head_world = armature.matrix_world @ head.matrix
+        origin = head_world.to_translation()
+        center = sum((eyes.matrix_world @ Vector(corner) for corner in eyes.bound_box), Vector()) / 8
+        facing = center - origin
+        facing.z = 0
+        if facing.length > 0.02:
+            return facing.normalized()
+    # glTF imports usually face -Y in Blender.
+    return Vector((0, -1, 0))
+
+
+def body_center(bodies: list[bpy.types.Object]) -> Vector:
+    low = Vector((1e9, 1e9, 1e9))
+    high = Vector((-1e9, -1e9, -1e9))
+    for obj in bodies:
+        for corner in obj.bound_box:
+            world = obj.matrix_world @ Vector(corner)
+            for axis in range(3):
+                low[axis] = min(low[axis], world[axis])
+                high[axis] = max(high[axis], world[axis])
+    return (low + high) / 2
+
+
+def body_bounds(bodies: list[bpy.types.Object]) -> tuple[Vector, Vector]:
+    low = Vector((1e9, 1e9, 1e9))
+    high = Vector((-1e9, -1e9, -1e9))
+    for obj in bodies:
+        for corner in obj.bound_box:
+            world = obj.matrix_world @ Vector(corner)
+            for axis in range(3):
+                low[axis] = min(low[axis], world[axis])
+                high[axis] = max(high[axis], world[axis])
+    return low, high
+
+
+def render_views(out_dir: Path, armature: bpy.types.Object, bodies: list[bpy.types.Object], tag: str) -> dict:
+    clear_pose(armature)
+    low, high = body_bounds(bodies)
+    center = (low + high) / 2
+    height = max(high.z - low.z, 1.0)
+    facing = facing_direction(armature)
+    side = Vector((-facing.y, facing.x, 0))
+    distance = height * 2.15
+    shots = {
+        "front": center + facing * distance,
+        "side": center + side * distance,
+        "back": center - facing * distance,
+    }
+    look = Vector((center.x, center.y, low.z + height * 0.48))
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_WORKBENCH"
+    scene.render.resolution_x = 540
+    scene.render.resolution_y = 720
+    scene.render.film_transparent = True
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.display.shading.light = "STUDIO"
+    scene.display.shading.color_type = "TEXTURE"
+    written = {}
+    for name, location in shots.items():
+        cam_data = bpy.data.cameras.new(f"FitCam{tag}{name}")
+        cam_data.lens = 38
+        cam = bpy.data.objects.new(f"FitCam{tag}{name}", cam_data)
+        bpy.context.scene.collection.objects.link(cam)
+        cam.location = location
+        cam.rotation_euler = (look - location).to_track_quat("-Z", "Y").to_euler()
+        scene.camera = cam
+        path = out_dir / f"{tag}-{name}.png"
+        scene.render.filepath = str(path)
+        bpy.ops.render.render(write_still=True)
+        written[name] = path.name
+    return written
+
+
+def parent_keep_world(obj: bpy.types.Object, armature: bpy.types.Object, bone_name: str) -> None:
+    world = obj.matrix_world.copy()
+    obj.parent = armature
+    obj.parent_type = "BONE"
+    obj.parent_bone = bone_name
+    obj.matrix_world = world
+    bpy.context.view_layer.update()
+
+
+def push_out(gear: bpy.types.Object, bodies: list[bpy.types.Object], distance: float) -> str:
+    center = Vector(gear_metrics(gear)["center"])
+    tree = combined_body_bvh(bodies)
+    location, normal, _index, _dist = tree.find_nearest(center)
+    if normal is None or normal.length < 1e-6:
+        normal = Vector((0, -1, 0))
+    normal = normal.normalized()
+    # Push away from the body, mostly horizontally so the bow stays at chest height.
+    horizontal = Vector((normal.x, normal.y, 0))
+    if horizontal.length < 0.2:
+        horizontal = Vector((0, -1, 0))
+    horizontal.normalize()
+    gear.matrix_world = Matrix.Translation(horizontal * distance) @ gear.matrix_world
+    bpy.context.view_layer.update()
+    return f"offset gear {distance:.2f}m along the body normal ({horizontal.x:.2f}, {horizontal.y:.2f})"
+
+
+def pose_score(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature: bpy.types.Object) -> tuple[int, int, int]:
+    clear_pose(armature)
+    idle = overlap_count(gear, bodies)
+    pose_arms_up(armature)
+    arms = overlap_count(gear, bodies)
+    pose_walk(armature)
+    walk = overlap_count(gear, bodies)
+    clear_pose(armature)
+    return idle, arms, walk
+
+
+def reparent_upright(gear: bpy.types.Object, armature: bpy.types.Object, bodies: list[bpy.types.Object]) -> str:
+    bone_name = next(
+        (name for name in ("spine_03", "spine_02", "Torso", "Spine") if name in armature.data.bones),
+        None,
+    )
+    if bone_name is None:
+        return "no back bone to re-parent to"
+    clear_pose(armature)
+    bone_matrix = armature.matrix_world @ armature.pose.bones[bone_name].matrix
+    origin = bone_matrix.to_translation()
+    best_key = None
+    best_matrix = None
+    best_note = ""
+    for radius in (0.22, 0.34):
+        for step in range(8):
+            angle = step * math.tau / 8
+            offset = Vector((math.cos(angle) * radius, math.sin(angle) * radius, 0.12))
+            matrix = Matrix.Translation(origin + offset) @ Euler((0, 0, angle), "XYZ").to_matrix().to_4x4()
+            gear.parent = None
+            gear.matrix_world = matrix
+            bpy.context.view_layer.update()
+            idle, arms, walk = pose_score(gear, bodies, armature)
+            key = max(idle, arms, walk)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_matrix = matrix.copy()
+                best_note = (
+                    f"radius {radius:.2f}m, yaw {math.degrees(angle):.0f}°, "
+                    f"idle {idle} / arms {arms} / walk {walk}"
+                )
+            if key == 0:
+                break
+        if best_key == 0:
+            break
+    gear.parent = None
+    gear.matrix_world = best_matrix
+    bpy.context.view_layer.update()
+    parent_keep_world(gear, armature, bone_name)
+    return f"re-parented gear to {bone_name} and stood it upright ({best_note})"
+
+
+def evaluate(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature: bpy.types.Object) -> dict:
+    issues: list[str] = []
+    poses: dict[str, int] = {}
+    clear_pose(armature)
+    rest = overlap_count(gear, bodies)
+    poses["idle"] = rest
+    if rest:
+        issues.append(f"Idle pose: bow intersects the body ({rest} triangle pairs, BVH overlap).")
+    metrics = gear_metrics(gear)
+    if metrics["bone"] not in {"hand_r", "hand_l", "spine_03", "spine_02", "Palm.R", "Palm.L"}:
+        issues.append(
+            f"Gear bone is {metrics['bone'] or 'unparented'}; a bow belongs on a hand or the back (spine_02 / spine_03)."
+        )
+    if not (0.55 <= metrics["longestM"] <= 1.45):
+        issues.append(f"Gear length is {metrics['longestM']}m; expected a bow between 0.55m and 1.45m.")
+    if metrics["upDot"] < 0.75 and metrics["bone"] in {"spine_03", "spine_02"}:
+        issues.append(f"Bow on the back is not upright (vertical alignment {metrics['upDot']}).")
+    if metrics["bone"] in {"hand_r", "hand_l", "Palm.R", "Palm.L"} and rest > 0:
+        issues.append("Bow is parented to the hand but its mesh passes through the torso. Orientation is wrong.")
+
+    pose_arms_up(armature)
+    arms = overlap_count(gear, bodies)
+    poses["armsUp"] = arms
+    if arms:
+        issues.append(f"Arms-up pose: overlap grows to {arms} triangle pairs.")
+
+    walk_name = pose_walk(armature)
+    walk = overlap_count(gear, bodies)
+    poses["walk"] = walk
+    if walk:
+        clip = walk_name if isinstance(walk_name, str) else "walk"
+        issues.append(f"Walk frame ({clip}): overlap is {walk} triangle pairs.")
+    elif isinstance(walk_name, str) and walk_name.startswith("no "):
+        issues.append("Walk clip missing, so the movement check could not run.")
+
+    clear_pose(armature)
+    passed = not issues
+    return {"pass": passed, "issues": issues, "poses": poses, "gear": metrics}
+
+
+def export_glb(path: Path) -> None:
+    bpy.ops.export_scene.gltf(
+        filepath=str(path),
+        export_format="GLB",
+        export_animations=True,
+        export_skins=True,
+        export_yup=True,
+    )
+
+
+def main() -> None:
+    args = parse_args()
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clear_scene()
+    bpy.ops.import_scene.gltf(filepath=args.character)
+    armature = find_armature()
+    gear_objects = [obj for obj in bpy.data.objects if is_gear(obj)]
+    if not gear_objects:
+        raise SystemExit("Fit check found no gear mesh. Equip a bow or sword first.")
+    gear = gear_objects[0]
+    bodies = body_meshes({obj.name for obj in gear_objects})
+    attempts = []
+    fixes: list[str] = []
+
+    for attempt_index in range(3):
+        report = evaluate(gear, bodies, armature)
+        renders = render_views(out_dir, armature, bodies, f"try{attempt_index + 1}")
+        attempts.append(
+            {
+                "try": attempt_index + 1,
+                "pass": report["pass"],
+                "issues": report["issues"],
+                "poses": report["poses"],
+                "gear": report["gear"],
+                "fixesApplied": list(fixes),
+                "renders": renders,
+            }
+        )
+        print(f"FIT try {attempt_index + 1} pass={report['pass']} poses={report['poses']}")
+        if report["pass"]:
+            break
+        if attempt_index >= 2:
+            break
+        clear_pose(armature)
+        if attempt_index == 0:
+            fixes.append(reparent_upright(gear, armature, bodies))
+        else:
+            fixes.append(push_out(gear, bodies, 0.16))
+            if gear.parent_type == "BONE":
+                parent_keep_world(gear, armature, gear.parent_bone)
+
+    passed = attempts[-1]["pass"]
+    shipped = None
+    if passed:
+        shipped = "equipped-pass.glb"
+        export_glb(out_dir / shipped)
+    payload = {
+        "character": args.name,
+        "gear": args.gear,
+        "source": "blender-fit-check",
+        "script": "scripts/blender/fit_check.py",
+        "pass": passed,
+        "needsHuman": not passed,
+        "ship": passed,
+        "attempts": attempts,
+        "glb": shipped,
+        "note": "Recorded headless Blender run. A live Vercel Sandbox run uses this same script.",
+    }
+    (out_dir / "report.json").write_text(json.dumps(payload, indent=2))
+    print("FIT report", "PASS" if passed else "NEEDS HUMAN")
+
+
+if __name__ == "__main__":
+    main()

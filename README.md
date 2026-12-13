@@ -1,3 +1,56 @@
-# New repo
+# Greenwood 3D Art Factory
 
-This repo was created by a Cursor cloud agent.
+LOAR’s Greenwood cast lands on a factory board. Each character that still lacks a body, a rig, or gear becomes a job. The queue runs a few at a time, Tripo calls are throttled on their own, and a headless Blender fit check decides what is allowed to ship.
+
+## Pitch
+
+Greenwood’s outlaws already live in LOAR, and most of them still need a body or a bow that actually fits. This factory reads that backlog, runs Generate, Texture, Rig, Equip, and Fit Check under a concurrency cap, and ships only the characters whose gear survives a Blender overlap check. Judges can press Run all backlog and watch the queue fill ten slots while the rest stay queued.
+
+## 60-second demo
+
+1. Open the board. Say the cards came from LOAR’s public `entities.list` for Greenwood, not from a typed prompt. Point at **Running 0 / queued …**.
+2. Leave MAX_CONCURRENCY at 10 (the Hobby sandbox cap) and point at the Tripo lane, which stays at 2 even when ten jobs are running.
+3. Press **Run all backlog**. Ten jobs start. Model jobs take the Tripo lane. Gear jobs take the other sandbox slots. The rest stay queued.
+4. Select Wren Ashby. Her fit-check card shows the recorded Blender contact sheets: the bow clips, two auto-fix tries still overlap, and the card ends **Needs human**. She is not shipped.
+5. The typed prompt under the queue is optional. It only adds another demo card.
+
+## How it uses Vercel and Factory
+
+- **Next.js** is the board, the gallery, and the character viewer (three.js).
+- **Vercel Board** (`@vercel/board`) can create fit-check tasks on channel `greenwood` when `BOARD_TOKEN` or the deployment OIDC token is present. The on-page queue is the board you can demo without that token.
+- **Vercel Sandbox** (`@vercel/sandbox`) is how a live Equip and Fit Check run `blender --background --python`. `MAX_CONCURRENCY` defaults to **10**, the Hobby limit. Set it up to **10000** on Pro. The preview has no OIDC token, so the recorded Blender run is what you see.
+- **Vercel Cron** hits `/api/cron/tick` daily. The tick does not spend Tripo or Sandbox credits.
+- **Factory Droid SDK** (`@factory/droid-sdk/api`) starts one workstream with `POST /api/v0/sessions/workstreams` when `FACTORY_API_KEY` and either `FACTORY_ENVIRONMENT_ID` or `FACTORY_COMPUTER_ID` are set. The model id for Droid runs is `auto` (Factory Router). `droid exec --model auto` is the same choice from the CLI.
+- **Tripo3D** live calls go through a separate throttle: `TRIPO_MAX_CONCURRENT` (default 2) and `TRIPO_MIN_INTERVAL_MS` (default 1100). HTTP 429 uses `Retry-After` or exponential backoff. Docs: `https://openapi.tripo3d.ai/v3`.
+- **LOAR** backlog is `GET https://api.loar.fun/trpc/entities.list` for universe `0xe9195753dbf2933d6fd2f71227f900af914428dd`. That read is public. Write-back is **off**. With `LOAR_WRITEBACK=true` and `LOAR_API_KEY`, a passing model can be posted to `POST /v1/universes/:id/submissions`, which waits for the owner to review it.
+
+## Fit check
+
+`scripts/blender/fit_check.py` loads the equipped GLB and checks:
+
+1. BVH triangle overlap between the bow and the body.
+2. The bow’s bone, length, and upright alignment.
+3. The same overlap in an arms-up pose and a walk frame.
+4. Front, side, and back renders.
+
+On failure it auto-fixes at most twice (re-parent onto `spine_03`, then push along the body normal) and re-checks. The recorded Wren run still overlaps, so `ship` is false. That report is `public/fitcheck/wren/report.json`. It is a real Blender run, not a live Sandbox call.
+
+The mesh is a CC0 Quaternius ranger used because Wren has no LOAR model yet. See CREDITS.md.
+
+## Deploy on Vercel
+
+1. Import this repo. Framework preset: Next.js.
+2. Set `MAX_CONCURRENCY` (10 on Hobby, up to 10000 on Pro). Sandbox auth is the project’s OIDC token. Do not put `VERCEL_TOKEN` in the browser.
+3. Optional: `TRIPO_API_KEY`, `FACTORY_API_KEY`, `FACTORY_ENVIRONMENT_ID` or `FACTORY_COMPUTER_ID`, `BOARD_TOKEN`, `LOAR_API_KEY`, `LOAR_API_BASE_URL`, `CRON_SECRET`.
+4. Leave `LOAR_WRITEBACK` unset. Set it to the word `true` only when you want passing GLBs submitted to LOAR’s review queue.
+5. `npx vercel deploy`.
+
+```bash
+npm install
+npm run dev
+npm run build
+```
+
+## What works without keys
+
+The queue, the LOAR backlog, the recorded fit-check report, and the spinning test mesh. Live Tripo, Factory workstreams, Vercel Sandbox, Board task creation, and LOAR write-back stay idle until their keys exist, and the UI says so.
