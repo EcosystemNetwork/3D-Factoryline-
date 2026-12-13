@@ -1,4 +1,4 @@
-# Greenwood 3D Art Factory
+# 3D Factoryline
 
 LOAR’s Greenwood cast lands on a factory board. Each character that still lacks a body, a rig, or gear becomes a job. The queue runs a few at a time, Tripo calls are throttled on their own, and a headless Blender fit check decides what is allowed to ship.
 
@@ -18,7 +18,7 @@ Greenwood’s outlaws already live in LOAR, and most of them still need a body o
 
 - **Next.js** is the board, the gallery, and the character viewer (three.js).
 - **Vercel Board** (`@vercel/board`) can create fit-check tasks on channel `greenwood` when `BOARD_TOKEN` or the deployment OIDC token is present. The on-page queue is the board you can demo without that token.
-- **Vercel Sandbox** (`@vercel/sandbox`) is how a live Equip and Fit Check run `blender --background --python`. `MAX_CONCURRENCY` defaults to **10**, the Hobby limit. Set it up to **10000** on Pro. The preview has no OIDC token, so the recorded Blender run is what you see.
+- **Vercel Sandbox** (`@vercel/sandbox`) runs `blender --background --python` for a live fit check. Auth is an access token plus team id and project id (`SANDBOX_ACCESS_TOKEN`, `SANDBOX_TEAM_ID`, `SANDBOX_PROJECT_ID`), passed into `Sandbox.create` as `token`, `teamId`, and `projectId`. On Vercel, `VERCEL_TOKEN` + `VERCEL_TEAM_ID` + `VERCEL_PROJECT_ID` or the OIDC token also work. The first boot runs `apt-get install blender` plus headless libraries, then `sandbox.snapshot()`. Set `GREENWOOD_SANDBOX_SNAPSHOT` to that id so later jobs skip apt. Each card says `local` or `Vercel Sandbox <id>`. `MAX_CONCURRENCY` defaults to **10**.
 - **Vercel Cron** hits `/api/cron/tick` daily. The tick does not spend Tripo or Sandbox credits.
 - **Factory Droid SDK** (`@factory/droid-sdk/api`) starts one workstream with `POST /api/v0/sessions/workstreams` when `FACTORY_API_KEY` and either `FACTORY_ENVIRONMENT_ID` or `FACTORY_COMPUTER_ID` are set. The model id for Droid runs is `auto` (Factory Router). `droid exec --model auto` is the same choice from the CLI.
 - **Tripo3D** live calls go through a separate throttle: `TRIPO_MAX_CONCURRENT` (default 2) and `TRIPO_MIN_INTERVAL_MS` (default 1100). HTTP 429 uses `Retry-After` or exponential backoff. Docs: `https://openapi.tripo3d.ai/v3`.

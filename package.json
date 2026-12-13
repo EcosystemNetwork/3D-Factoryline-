@@ -1,5 +1,5 @@
 {
-  "name": "greenwood-factory",
+  "name": "3d-factoryline",
   "private": true,
   "scripts": {
     "dev": "next dev",

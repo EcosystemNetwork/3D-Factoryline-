@@ -6,8 +6,8 @@ const display = Cormorant_Garamond({ subsets: ["latin"], weight: ["600", "700"],
 const sans = Outfit({ subsets: ["latin"], weight: ["400", "500", "600"], variable: "--font-sans" });
 
 export const metadata: Metadata = {
-  title: "Greenwood 3D Art Factory",
-  description: "LOAR backlog to rigged, fit-checked Greenwood characters.",
+  title: "3D Factoryline",
+  description: "3D Factoryline runs the LOAR Greenwood backlog through a fit-checked 3D pipeline.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

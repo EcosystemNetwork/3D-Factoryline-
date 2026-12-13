@@ -54,6 +54,9 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
   const [selectedId, setSelectedId] = useState(featuredId);
   const [prompt, setPrompt] = useState("Greenwood ranger with bow and leather armor");
   const [report, setReport] = useState<FitReport | null>(null);
+  const [backends, setBackends] = useState<Record<string, string>>({});
+  const [liveLog, setLiveLog] = useState<string[]>([]);
+  const [sandboxBusy, setSandboxBusy] = useState(false);
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
 
@@ -99,6 +102,59 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
     setActive(false);
   }
 
+  async function runSandbox(jobId: string) {
+    if (sandboxBusy) return;
+    setSandboxBusy(true);
+    setLiveLog(["Starting Vercel Sandbox…"]);
+    setSelectedId(jobId);
+    try {
+      const response = await fetch("/api/sandbox/fit", { method: "POST" });
+      if (!response.ok || !response.body) {
+        const text = await response.text();
+        setLiveLog((lines) => [...lines, text || `Sandbox route returned ${response.status}.`]);
+        return;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() ?? "";
+        for (const event of events) {
+          const data = event.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice(6)).join("");
+          if (!data) continue;
+          const parsed = JSON.parse(data) as {
+            type?: string;
+            line?: string;
+            result?: { ok?: boolean; backend?: string; sandboxId?: string | null; durationMs?: number; reason?: string; report?: FitReport | null };
+          };
+          if (parsed.type === "log" && parsed.line) {
+            setLiveLog((lines) => [...lines, parsed.line as string].slice(-80));
+          }
+          if (parsed.type === "done" && parsed.result) {
+            const result = parsed.result;
+            if (result.backend === "sandbox" && result.sandboxId) {
+              const seconds = Math.round((result.durationMs ?? 0) / 1000);
+              setBackends((current) => ({ ...current, [jobId]: `Vercel Sandbox ${result.sandboxId} · ${seconds}s` }));
+            } else {
+              setBackends((current) => ({ ...current, [jobId]: "local" }));
+            }
+            if (result.report && Array.isArray(result.report.attempts)) setReport(result.report);
+            if (result.reason) setLiveLog((lines) => [...lines, result.reason as string].slice(-80));
+          }
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Sandbox stream failed";
+      setLiveLog((lines) => [...lines, message]);
+    } finally {
+      setSandboxBusy(false);
+    }
+  }
+
   function addPrompt(event: React.FormEvent) {
     event.preventDefault();
     const name = prompt.trim();
@@ -124,8 +180,9 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
     <>
       <p className="banner">
         Demo queue. Running and queued counts are the real scheduler (max {limits.maxConcurrency}, Tripo lane{" "}
-        {limits.tripoMaxConcurrent} with {limits.tripoMinIntervalMs}ms between starts). Wren’s fit-check numbers are one
-        recorded Blender run. Other cards are timing only, and nothing is shipped unless that run passed.
+        {limits.tripoMaxConcurrent} with {limits.tripoMinIntervalMs}ms between starts). Cards say local until a Vercel
+        Sandbox run finishes. Wren’s contact sheets are a local Blender recording, not a sandbox. Other cards are timing
+        only, and nothing is shipped unless a fit check passed.
         {backlog.warning ? ` ${backlog.warning}` : ` Backlog source: live LOAR entities.list.`}
       </p>
       <section className="meter">
@@ -188,7 +245,10 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
                     <span className="name">{job.name}</span>
                     <span className="sub">{job.gaps.join(" · ") || "clear"}</span>
                   </span>
-                  <span className="sub">{stage ? STAGE_LABEL[stage] : "Waiting"}</span>
+                  <span>
+                    <span className="sub">{stage ? STAGE_LABEL[stage] : "Waiting"}</span>
+                    <span className="sub">{backends[job.id] ?? "local"}</span>
+                  </span>
                   <Status job={job} />
                 </button>
               );
@@ -202,7 +262,17 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
           </form>
         </div>
         <aside className="panel detail">
-          {selected ? <Detail job={selected} report={report} featured={selected.id === featuredId} /> : null}
+          {selected ? (
+            <Detail
+              job={selected}
+              report={report}
+              featured={selected.id === featuredId}
+              backend={backends[selected.id] ?? "local"}
+              liveLog={selected.id === featuredId ? liveLog : []}
+              sandboxBusy={sandboxBusy}
+              onSandbox={() => void runSandbox(selected.id)}
+            />
+          ) : null}
         </aside>
       </section>
     </>
@@ -216,7 +286,23 @@ function Status({ job }: { job: QueueJob }) {
   return <span className={`pill ${kind}`}>{label}</span>;
 }
 
-function Detail({ job, report, featured }: { job: QueueJob; report: FitReport | null; featured: boolean }) {
+function Detail({
+  job,
+  report,
+  featured,
+  backend,
+  liveLog,
+  sandboxBusy,
+  onSandbox,
+}: {
+  job: QueueJob;
+  report: FitReport | null;
+  featured: boolean;
+  backend: string;
+  liveLog: string[];
+  sandboxBusy: boolean;
+  onSandbox: () => void;
+}) {
   const stages = stagesFor(job.gaps);
   const current = stageOf(job);
   const showReport = featured && (current === "fit" || job.status === "needs-human" || job.status === "passed" || report);
@@ -225,7 +311,15 @@ function Detail({ job, report, featured }: { job: QueueJob; report: FitReport | 
       <p className="eyebrow">{job.bodyType || "Prompt"}</p>
       <h2>{job.name}</h2>
       <p className="note">{job.description}</p>
+      <p className="pill">{backend}</p>
       {job.wiki ? <p><a href={job.wiki}>Open on LOAR</a></p> : null}
+      {featured ? (
+        <p>
+          <button className="ghost" type="button" onClick={onSandbox} disabled={sandboxBusy}>
+            {sandboxBusy ? "Sandbox running" : "Run fit check in Vercel Sandbox"}
+          </button>
+        </p>
+      ) : null}
       <div className="stages">
         {stages.map((stage) => {
           const index = stages.indexOf(stage);
@@ -240,16 +334,20 @@ function Detail({ job, report, featured }: { job: QueueJob; report: FitReport | 
         })}
       </div>
       {job.hold ? <p className="note">{job.hold}</p> : null}
-      <pre className="log">{logsFor(job, featured, report)}</pre>
+      <pre className="log">{[logsFor(job, featured, report, backend), ...liveLog].filter(Boolean).join("\n")}</pre>
       {showReport && report ? <FitSheets report={report} /> : null}
     </>
   );
 }
 
-function logsFor(job: QueueJob, featured: boolean, report: FitReport | null): string {
+function logsFor(job: QueueJob, featured: boolean, report: FitReport | null, backend: string): string {
   const stage = stageOf(job);
   const lines = [
-    "Demo replay. This line is the scheduler, not a live vendor call.",
+    `Backend: ${backend}.`,
+    backend.startsWith("Vercel Sandbox")
+      ? "This card's latest fit check ran in that sandbox."
+      : "No Vercel Sandbox run is recorded for this card. Local means the build machine, or demo timing.",
+    "Demo replay lines below are the scheduler, not a live vendor call.",
     stage ? `Stage ${stage}.` : "Queued for a free sandbox slot.",
   ];
   if (stage === "generate" || stage === "texture" || stage === "rig") {

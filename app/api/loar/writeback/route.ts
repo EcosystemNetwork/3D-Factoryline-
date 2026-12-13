@@ -35,7 +35,7 @@ export async function POST(request: Request) {
       url: url.toString(),
       title: title || "Greenwood fit-check GLB",
       rights: "original",
-      notes: "Submitted by Greenwood 3D Art Factory after a passing fit check. Lands in the owner review queue.",
+      notes: "Submitted by 3D Factoryline after a passing fit check. Lands in the owner review queue.",
     }),
   });
   if (!response.ok) return Response.json({ submitted: false, status: response.status }, { status: 502 });
