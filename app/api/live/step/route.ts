@@ -1,4 +1,4 @@
-import { getIdentity } from "../../../../cursor/identity.js";
+import { requireOwner } from "@/lib/owner";
 import { tripoRequest } from "@/lib/tripo";
 
 export const runtime = "nodejs";
@@ -14,8 +14,8 @@ function withinBudget(): boolean {
 }
 
 export async function POST(request: Request) {
-  const identity = await getIdentity(request);
-  if (!identity.verified) return Response.json({ error: "Sign in to spend Tripo credits." }, { status: 401 });
+  const owner = await requireOwner(request);
+  if (!owner.ok) return owner.response;
   if (!withinBudget()) return Response.json({ error: "Tripo budget for this minute is used.", retryAfterMs: 5000 }, { status: 429 });
   const body = (await request.json().catch(() => null)) as { phase?: string; prompt?: string; taskId?: string } | null;
   const phase = body?.phase;

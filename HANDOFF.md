@@ -44,7 +44,7 @@ Next.js 15 App Router. UI state for the queue lives in the browser. LOAR reads a
 | `lib/factory.ts` | One workstream start. Used by `POST /api/live/workstream`. |
 | `lib/sandbox-fit.ts` | `runFitInSandbox`: sandbox create (from `GREENWOOD_SANDBOX_SNAPSHOT` when set, else apt-installs Blender), optional `equip.py`, `fit_check.py`, snapshot. `runWrenFitInSandbox` wraps it for Wren’s stand-in GLB. |
 | `lib/loar-model.ts` | Looks up a character’s GLB on LOAR (rigged first) and downloads it, max 20MB, LOAR file store only. |
-| `app/api/sandbox/fit/route.ts` | SSE log stream. `{}` runs Wren; `{ jobId }` downloads that LOAR character, equips a bow, and fit-checks it. Requires Cursor app identity. Up to `min(MAX_CONCURRENCY, 10)` runs per server instance. |
+| `app/api/sandbox/fit/route.ts` | SSE log stream. `{}` runs Wren; `{ jobId }` downloads that LOAR character, equips a bow, and fit-checks it. Requires a Sign in with Vercel session (`requireOwner`). Up to `min(MAX_CONCURRENCY, 10)` runs per server instance. |
 | `scripts/run-fit-sandbox.ts` | Same path from the terminal: `node --env-file=.env.local --experimental-strip-types scripts/run-fit-sandbox.ts [entityId]`. Writes `fit-runs/*.json` (gitignored). |
 | `app/api/live/step/route.ts` | One Tripo phase: `generate`, `texture`, `rig`, or `poll`. Identity required. 24 calls/minute cap. |
 | `app/api/live/workstream/route.ts` | Starts one Factory workstream. Identity required. |
@@ -57,7 +57,7 @@ Next.js 15 App Router. UI state for the queue lives in the browser. LOAR reads a
 | `scripts/blender/fit_check.py` | Fit check, two auto-fixes, `report.json`, contact sheets. |
 | `public/fitcheck/wren/` | Recorded Wren report and renders. |
 | `public/models/wren-under-test.glb` | CC0 Quaternius ranger with a bow. Not a Tripo mesh. See `CREDITS.md`. |
-| `cursor/identity.js` | Signed-in viewer for paid routes. Do not edit. |
+| `lib/auth.ts`, `lib/owner.ts`, `app/api/auth/*` | Sign in with Vercel (OAuth + PKCE) and the owner gate for paid routes. `cursor/identity.js` is no longer used. |
 
 ### Data flow
 
@@ -136,7 +136,7 @@ Copy `.env.example` to `.env.local` for local secrets. Never commit values.
 
 `/setup` reads these names and shows Set or Not set. It never renders the values.
 
-Paid routes call `getIdentity` from `cursor/identity.js`. Locally, with neither `CURSOR_APP_ID` nor `VERCEL` set, that helper simulates a viewer so the routes are reachable. On the published host it requires a real Cursor sign-in.
+Paid routes call `requireOwner` (`lib/owner.ts`), which reads the Sign in with Vercel session from `lib/auth.ts`. Locally, on `next dev` with no OAuth app configured, a simulated viewer makes the routes reachable. A deploy (or `next start`) requires a real Vercel sign-in.
 
 ## 4. Current status
 
@@ -162,7 +162,7 @@ Not done:
 - **Sandbox.** Put the three `SANDBOX_*` values in the host secrets, open Wren’s page or the board button, and confirm the SSE log names a real session id. Then set `GREENWOOD_SANDBOX_SNAPSHOT` from the log so the next boot skips apt (snapshot boots take about 15–18s against about 55s with apt). The snapshot only holds Blender; the scripts upload on every run. Until the variable is set, a server instance reuses the first snapshot it makes for its later runs. First boot installs `blender` plus `libxi6 libxxf86vm1 libxrender1 libgl1 libsm6 libxext6 libxfixes3` and can exceed a short serverless limit (`maxDuration` on the route is 800).
 - **Scaling.** The UI can queue all 107 jobs. Sampled characters with a rigged LOAR model get a real sandbox fit check; the other cards are timing. A real 100-model run needs Pro concurrency, the Tripo cap raised on purpose, and server-side job state.
 - **Queue state** is saved in the browser (`localStorage` key `factoryline.board.v1`) and resumes after a refresh. A sandbox still running at reload cannot report back to the new tab, so that card becomes **Needs human** with a note to run it again. **Reset board** clears it. It is per browser, not shared, and cron does not resume it.
-- **Auth.** Paid routes trust Cursor identity. There is no second login. Do not add a password gate.
+- **Auth.** Paid routes go through `requireOwner` (`lib/owner.ts`), which reads a Sign in with Vercel session (`lib/auth.ts`: OAuth + PKCE, HMAC-signed `gf_session` cookie, 12h). Without `NEXT_PUBLIC_VERCEL_APP_CLIENT_ID` + `SESSION_SECRET` a deploy refuses every paid route; local `next dev` without them uses a simulated viewer. On a deploy, `OWNER_VERCEL_SUBS` or `OWNER_EMAILS` must also be set, or every paid route answers 403; only local `next dev` admits any signed-in viewer without them. Do not add a password gate.
 - **Write-back** posts a public https GLB URL to LOAR’s review queue. It does not write canon by itself. Keep `LOAR_WRITEBACK` unset until that is intended.
 - **Gallery “Download GLB”** only appears when LOAR returned a Firebase Storage model URL. The six lore leads have none.
 - **Contact sheets** are small in frame. They are the real renders.

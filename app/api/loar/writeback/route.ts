@@ -1,9 +1,10 @@
-import { getIdentity } from "../../../../cursor/identity.js";
+import { requireOwner } from "@/lib/owner";
 import { GREENWOOD_UNIVERSE } from "@/lib/backlog";
+import { ENTITY_ID } from "@/lib/loar-model";
 
 export async function POST(request: Request) {
-  const identity = await getIdentity(request);
-  if (!identity.verified) return Response.json({ error: "Sign in required." }, { status: 401 });
+  const owner = await requireOwner(request);
+  if (!owner.ok) return owner.response;
   if (process.env.LOAR_WRITEBACK !== "true" || !process.env.LOAR_API_KEY) {
     return Response.json({
       submitted: false,
@@ -12,6 +13,7 @@ export async function POST(request: Request) {
   }
   const body = (await request.json().catch(() => null)) as { entityId?: string; title?: string; url?: string } | null;
   const entityId = body?.entityId ?? "";
+  if (!ENTITY_ID.test(entityId)) return Response.json({ error: "Unknown character." }, { status: 400 });
   const title = (body?.title ?? "").slice(0, 200);
   let url: URL;
   try {

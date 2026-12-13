@@ -278,3 +278,30 @@ h1, h2, h3 { font-family: Cinzel, serif; font-weight: 700; }
 .sample-shots img { width: 100%; height: 120px; object-fit: contain; background: #d7ddd4; border-radius: 8px; }
 .sample-shots.waiting { display: block; padding: 10px; border: 1px dashed var(--line); border-radius: 8px; font-size: 12px; color: var(--faint); }
 .sample-note { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.4; }
+
+/* Sign in with Vercel */
+.auth-chip, .auth-signin {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.auth-chip img { border-radius: 50%; }
+.auth-chip.muted { color: var(--faint); }
+.auth-chip button {
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.auth-signin {
+  background: var(--ink);
+  color: #000;
+  font-weight: 600;
+  padding: 7px 12px;
+  border-radius: 8px;
+}
+.auth-signin:hover { background: #fff; }

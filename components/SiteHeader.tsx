@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { AuthButton } from "./AuthButton";
 
 const LINKS = [
   { href: "/", label: "Board" },
@@ -24,6 +25,7 @@ export function SiteHeader() {
           );
         })}
       </nav>
+      <AuthButton />
     </header>
   );
 }

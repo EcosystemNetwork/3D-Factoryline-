@@ -19,6 +19,7 @@ export type FitRunResult = {
 };
 
 const MAX_RENDER_BYTES = 1_500_000;
+const SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 type Creds = { token: string; teamId: string; projectId: string };
 
@@ -225,7 +226,8 @@ export async function runFitInSandbox(job: FitJob, onLine: (line: string) => voi
     let madeSnapshot: string | null = snapshotId || null;
     if (!snapshotId && fit.exitCode === 0 && report) {
       onLine("Saving a snapshot with Blender installed so the next job can skip apt-get. This stops the VM.");
-      const snap = await sandbox.snapshot({ expiration: 0 });
+      // Finite expiry: until GREENWOOD_SANDBOX_SNAPSHOT is set, every passing run makes a new one.
+      const snap = await sandbox.snapshot({ expiration: SNAPSHOT_TTL_MS });
       madeSnapshot = snap.snapshotId;
       learnedSnapshot = madeSnapshot;
       onLine(`Snapshot ${madeSnapshot}. Set GREENWOOD_SANDBOX_SNAPSHOT to that id.`);

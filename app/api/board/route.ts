@@ -1,9 +1,9 @@
-import { getIdentity } from "../../../cursor/identity.js";
+import { requireOwner } from "@/lib/owner";
 import { readLimits } from "@/lib/limits";
 
 export async function POST(request: Request) {
-  const identity = await getIdentity(request);
-  if (!identity.verified) return Response.json({ error: "Sign in required." }, { status: 401 });
+  const owner = await requireOwner(request);
+  if (!owner.ok) return owner.response;
   if (!process.env.BOARD_TOKEN && !process.env.VERCEL_OIDC_TOKEN) {
     return Response.json({
       created: false,

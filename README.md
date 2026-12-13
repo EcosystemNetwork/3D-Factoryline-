@@ -19,6 +19,7 @@ Greenwood’s outlaws already live in LOAR, and most of them still need a body o
 ## How it uses Vercel and Factory
 
 - **Next.js** is the board, the gallery, and the character viewer (three.js).
+- **Sign in with Vercel** gates every route that spends credits (Sandbox, Tripo, Factory, Board, LOAR write-back). OAuth + PKCE against `vercel.com/oauth/authorize`; the session is an HMAC-signed cookie. Set `NEXT_PUBLIC_VERCEL_APP_CLIENT_ID`, `VERCEL_APP_CLIENT_SECRET`, `SESSION_SECRET`.
 - **Vercel Board** (`@vercel/board`) can create fit-check tasks on channel `greenwood` when `BOARD_TOKEN` or the deployment OIDC token is present. The on-page queue is the board you can demo without that token.
 - **Vercel Sandbox** (`@vercel/sandbox`) runs `blender --background --python` for a live fit check. Auth is an access token plus team id and project id (`SANDBOX_ACCESS_TOKEN`, `SANDBOX_TEAM_ID`, `SANDBOX_PROJECT_ID`), passed into `Sandbox.create` as `token`, `teamId`, and `projectId`. On Vercel, `VERCEL_TOKEN` + `VERCEL_TEAM_ID` + `VERCEL_PROJECT_ID` or the OIDC token also work. The first boot runs `apt-get install blender` plus headless libraries, then `sandbox.snapshot()`. Set `GREENWOOD_SANDBOX_SNAPSHOT` to that id so later jobs skip apt. Each card says `local` or `Vercel Sandbox <id>`. `MAX_CONCURRENCY` defaults to **10**.
 - **Vercel Cron** hits `/api/cron/tick` daily. The tick does not spend Tripo or Sandbox credits.
@@ -37,12 +38,14 @@ Greenwood’s outlaws already live in LOAR, and most of them still need a body o
 
 On failure it auto-fixes at most twice (move the bow to a back carry on `spine_03`, then nudge it along the body normal) and re-checks. Wren fails in the hand on try 1 and passes on try 2 with zero overlap in every pose, so `ship` is true. The recorded report is `public/fitcheck/wren/report.json`.
 
+Live check, 2026-12-13: the same script ran in Vercel Sandbox `sbx_WSN1RtOctJKpwYwbvoOFgXjzUHDF`, booted from the Blender snapshot. Try 1 failed, try 2 passed, `ship: true`, 27 seconds end to end.
+
 The mesh is a CC0 Quaternius ranger used because Wren has no LOAR model yet. See CREDITS.md.
 
 ## Deploy on Vercel
 
 1. Import this repo. Framework preset: Next.js.
-2. Set `MAX_CONCURRENCY` (10 on Hobby, up to 10000 on Pro). Sandbox auth is the project’s OIDC token. Do not put `VERCEL_TOKEN` in the browser.
+2. Create a Vercel App (Team Settings → Apps), add `https://<host>/api/auth/callback`, enable `openid email profile`, and set `NEXT_PUBLIC_VERCEL_APP_CLIENT_ID`, `VERCEL_APP_CLIENT_SECRET`, `SESSION_SECRET`. Set `MAX_CONCURRENCY` (10 on Hobby, up to 10000 on Pro). Sandbox auth is the project’s OIDC token. Do not put `VERCEL_TOKEN` in the browser.
 3. Optional: `TRIPO_API_KEY`, `FACTORY_API_KEY`, `FACTORY_ENVIRONMENT_ID` or `FACTORY_COMPUTER_ID`, `BOARD_TOKEN`, `LOAR_API_KEY`, `LOAR_API_BASE_URL`, `CRON_SECRET`.
 4. Leave `LOAR_WRITEBACK` unset. Set it to the word `true` only when you want passing GLBs submitted to LOAR’s review queue.
 5. `npx vercel deploy`.

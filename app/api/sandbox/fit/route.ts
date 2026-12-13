@@ -1,4 +1,4 @@
-import { getIdentity } from "../../../../cursor/identity.js";
+import { requireOwner } from "@/lib/owner";
 import { readLimits } from "@/lib/limits";
 import { downloadLoarGlb, ENTITY_ID } from "@/lib/loar-model";
 import { runFitInSandbox, runWrenFitInSandbox, type FitRunResult } from "@/lib/sandbox-fit";
@@ -15,10 +15,8 @@ let running = 0;
  * Streams log lines and a final result as server-sent events.
  */
 export async function POST(request: Request) {
-  const identity = await getIdentity(request);
-  if (!identity.verified) {
-    return Response.json({ error: "Sign in to start a Vercel Sandbox." }, { status: 401 });
-  }
+  const owner = await requireOwner(request);
+  if (!owner.ok) return owner.response;
   const body = (await request.json().catch(() => null)) as { jobId?: string } | null;
   const jobId = body?.jobId?.trim() || null;
   if (jobId && !ENTITY_ID.test(jobId)) return Response.json({ error: "Unknown character." }, { status: 400 });
