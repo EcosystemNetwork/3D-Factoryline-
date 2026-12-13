@@ -2,6 +2,8 @@
 
 Read this before changing the app. It matches the code on `main` as of this commit. It does not describe work that is only planned.
 
+LOAR API gaps for their developers: [docs/LOAR_HANDOFF.md](docs/LOAR_HANDOFF.md).
+
 ## 1. What this is
 
 3D Factoryline was built for the **Sleigh the Backlog** hackathon (Vercel × Factory × Orion) on **13 Dec 2026**. The product takes the **LOAR Greenwood** universe backlog and walks each character through:
