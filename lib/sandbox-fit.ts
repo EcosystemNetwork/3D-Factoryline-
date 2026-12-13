@@ -80,6 +80,12 @@ function slug(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "job";
 }
 
+/**
+ * A snapshot this server instance made with Blender installed. Later runs in the same
+ * instance boot from it when GREENWOOD_SANDBOX_SNAPSHOT is not set.
+ */
+let learnedSnapshot: string | null = null;
+
 /** Runs Wren's recorded stand-in GLB, which already holds a bow. */
 export async function runWrenFitInSandbox(onLine: (line: string) => void): Promise<FitRunResult> {
   const glb = await readFile(path.join(process.cwd(), "public", "models", "wren-under-test.glb"));
@@ -114,7 +120,7 @@ export async function runFitInSandbox(job: FitJob, onLine: (line: string) => voi
   }
 
   const { Sandbox } = await import("@vercel/sandbox");
-  const snapshotId = process.env.GREENWOOD_SANDBOX_SNAPSHOT?.trim();
+  const snapshotId = process.env.GREENWOOD_SANDBOX_SNAPSHOT?.trim() || learnedSnapshot || undefined;
   const name = `gf-${slug(job.name)}-${Date.now().toString(36)}`;
   const sink = lineSink((line) => onLine(scrub(line, creds?.token)));
   let sandbox: InstanceType<typeof Sandbox> | undefined;
@@ -221,6 +227,7 @@ export async function runFitInSandbox(job: FitJob, onLine: (line: string) => voi
       onLine("Saving a snapshot with Blender installed so the next job can skip apt-get. This stops the VM.");
       const snap = await sandbox.snapshot({ expiration: 0 });
       madeSnapshot = snap.snapshotId;
+      learnedSnapshot = madeSnapshot;
       onLine(`Snapshot ${madeSnapshot}. Set GREENWOOD_SANDBOX_SNAPSHOT to that id.`);
       sandbox = undefined;
     }

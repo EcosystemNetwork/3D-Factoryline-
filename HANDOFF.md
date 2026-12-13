@@ -66,7 +66,7 @@ Next.js 15 App Router. UI state for the queue lives in the browser. LOAR reads a
 3. The **Sample preview** panel shows which characters `pickSample` will take before anything runs: Wren first, then the rest in proportion to the backlog (need a body vs gear only, at least one of each), spread across the list so roles vary. `SAMPLE` is capped at 10 (the Hobby sandbox cap).
    **Run sample** is the real run. It ticks only the sampled jobs and starts a Vercel Sandbox for each one that has a rigged LOAR model (see 5). When it drains, the panel shows each character’s result, main issue, sandbox id, and the final front / side / back renders.
    **Demo all N** is the demo: it replays the whole backlog with `tickQueue` on a 420ms timer and starts no sandbox. Sampled characters keep their real result. If no sample has finished yet, it asks for confirmation first.
-4. The featured job is Wren Ashby. Her pass/fail comes from `public/fitcheck/wren/report.json`. That file has `"pass": false`, so she becomes **Needs human** and is not shipped.
+4. The featured job is Wren Ashby. Her pass/fail comes from `public/fitcheck/wren/report.json`. That file has `"pass": true` (the bow fails in her hand, then passes on a back carry), so she ships. Her page shows `public/fitcheck/wren/equipped-pass.glb`.
 5. Run sample starts a real sandbox for every sampled job that already has a rigged LOAR model (no `model` or `rig` gap), at most `min(MAX_CONCURRENCY, 10)` at once. The LOAR download and sandbox creation retry transient failures; creation uses `Sandbox.getOrCreate` by name, so a retry after a lost response reuses the sandbox instead of failing. Those cards wait at Fit check for the real result: pass ships, fail or error goes to **Needs human**, and the card shows the sandbox id. Stop aborts runs that have not started; ones already running finish on the server.
    Every other job that reaches Fit Check becomes `replayed` (“Demo timing only. Not fit-checked, not shipped.”).
 6. A separate button, **Run fit check in Vercel Sandbox**, `POST`s `/api/sandbox/fit` and appends SSE log lines. Only a returned sandbox session id changes that card’s backend label.
@@ -87,14 +87,16 @@ From `lib/limits.ts` and `lib/tripo.ts`:
 
 `scripts/blender/fit_check.py`:
 
-- BVH triangle overlap between the gear mesh and the body.
-- Bone must be a hand or back bone (`hand_r`, `hand_l`, `Palm.R`, `Palm.L`, `spine_02`, `spine_03` depending on the check site). Length must sit between 0.55m and 1.45m. A back-mounted bow must be upright.
-- Same overlap after an arms-up pose and a walk (or jog) frame.
+- BVH triangle overlap between the gear mesh and the body. Importer helpers are not body: Blender's glTF importer adds a 2m `Icosphere` bone shape (and parks helpers in `glTF_not_exported`). Both scripts drop these before export, and the check ignores them. Before this, that sphere caused a constant 14-pair "overlap" on every character.
+- Bone must be a hand or back bone. Gear length must be 0.35x to 0.8x the body height (Equip sizes the bow to 0.62x; LOAR bodies are about 1m tall). A back-mounted bow must be upright, and must sit behind the body.
+- The gear must rest against the body: a gap over `max(5cm, 3.5% of height)` fails as floating. Without this, the search "passed" by moving the bow away from the character.
+- Same overlap after an arms-up pose and a walk frame. Poses are applied in world space (a bone's local Y is its length axis, so the old local-Y "arms up" only twisted the arm). Rigs with no walk or jog clip, such as LOAR rigs, get a synthetic mid-stride pose.
+- Facing comes from the rig's left/right bones, so front/side/back renders are right whichever axis the model faces (LOAR models face +X).
 - Front, side, and back workbench renders.
 
-Auto-fix, at most two tries: (1) search offsets and re-parent onto `spine_03` (or `spine_02`), upright; (2) push the gear along the nearest body normal. A third failure sets `needsHuman` and does not write `equipped-pass.glb`.
+Auto-fix, at most two tries: (1) move the bow to a back carry on `spine_03` / `Spine02` (sized to the body, flat against the back, tilted across it), scoring each candidate attached to the bone in all three poses; (2) nudge it 3% of body height along the nearest body normal. A third failure sets `needsHuman` and does not write `equipped-pass.glb`.
 
-The Wren file on disk failed. Last attempt: idle overlap 14, arms-up 14, walk 0, bone `spine_03`, length 1.15m. The character page turns that into five checks (3 pass / 2 fail) and lists the two fix lines.
+Local results (Blender 5.2): Wren and LOAR Outlaws #100, #026, #079 all fail in the hand on try 1 and pass on try 2 with zero overlap in every pose and a 0.3–2cm gap to the back. The character page shows six checks (now including "Rests against the body").
 
 ### Demo replay
 
@@ -157,11 +159,11 @@ Not done:
 
 ## 5. Known issues and next steps
 
-- **Sandbox.** Put the three `SANDBOX_*` values in the host secrets, open Wren’s page or the board button, and confirm the SSE log names a real session id. Then set `GREENWOOD_SANDBOX_SNAPSHOT` from the log so the next boot skips apt. First boot installs `blender` plus `libxi6 libxxf86vm1 libxrender1 libgl1 libsm6 libxext6 libxfixes3` and can exceed a short serverless limit (`maxDuration` on the route is 800).
-- **Scaling.** The UI can queue all 107 jobs, but only Wren has a real fit-check artifact. The other cards are timing. A real 100-model run needs Pro concurrency, the Tripo cap raised on purpose, and durable job state. The queue is in React state and dies on refresh. Cron does not resume it.
+- **Sandbox.** Put the three `SANDBOX_*` values in the host secrets, open Wren’s page or the board button, and confirm the SSE log names a real session id. Then set `GREENWOOD_SANDBOX_SNAPSHOT` from the log so the next boot skips apt (snapshot boots take about 15–18s against about 55s with apt). The snapshot only holds Blender; the scripts upload on every run. Until the variable is set, a server instance reuses the first snapshot it makes for its later runs. First boot installs `blender` plus `libxi6 libxxf86vm1 libxrender1 libgl1 libsm6 libxext6 libxfixes3` and can exceed a short serverless limit (`maxDuration` on the route is 800).
+- **Scaling.** The UI can queue all 107 jobs. Sampled characters with a rigged LOAR model get a real sandbox fit check; the other cards are timing. A real 100-model run needs Pro concurrency, the Tripo cap raised on purpose, and server-side job state.
+- **Queue state** is saved in the browser (`localStorage` key `factoryline.board.v1`) and resumes after a refresh. A sandbox still running at reload cannot report back to the new tab, so that card becomes **Needs human** with a note to run it again. **Reset board** clears it. It is per browser, not shared, and cron does not resume it.
 - **Auth.** Paid routes trust Cursor identity. There is no second login. Do not add a password gate.
 - **Write-back** posts a public https GLB URL to LOAR’s review queue. It does not write canon by itself. Keep `LOAR_WRITEBACK` unset until that is intended.
-- **Fit check still fails** the Wren stand-in (idle and arms-up overlap after two fixes). Ship stays closed for her.
 - **Gallery “Download GLB”** only appears when LOAR returned a Firebase Storage model URL. The six lore leads have none.
 - **Contact sheets** are small in frame. They are the real renders.
 

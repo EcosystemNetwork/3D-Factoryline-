@@ -3,9 +3,9 @@
   "gear": "bow",
   "source": "blender-fit-check",
   "script": "scripts/blender/fit_check.py",
-  "pass": false,
-  "needsHuman": true,
-  "ship": false,
+  "pass": true,
+  "needsHuman": false,
+  "ship": true,
   "attempts": [
     {
       "try": 1,
@@ -14,7 +14,7 @@
         "Idle pose: bow intersects the body (124 triangle pairs, BVH overlap).",
         "Bow is parented to the hand but its mesh passes through the torso. Orientation is wrong.",
         "Arms-up pose: overlap grows to 124 triangle pairs.",
-        "Walk frame (Jog_Fwd_Loop_CHAR_ARM): overlap is 122 triangle pairs."
+        "Walk frame (Jog_Fwd_Loop): overlap is 122 triangle pairs."
       ],
       "poses": {
         "idle": 124,
@@ -29,7 +29,9 @@
           -0.746,
           0.045,
           1.475
-        ]
+        ],
+        "bodyHeightM": 1.875,
+        "gapM": 0.0
       },
       "fixesApplied": [],
       "renders": {
@@ -40,68 +42,35 @@
     },
     {
       "try": 2,
-      "pass": false,
-      "issues": [
-        "Idle pose: bow intersects the body (24 triangle pairs, BVH overlap).",
-        "Arms-up pose: overlap grows to 24 triangle pairs."
-      ],
+      "pass": true,
+      "issues": [],
       "poses": {
-        "idle": 24,
-        "armsUp": 24,
+        "idle": 0,
+        "armsUp": 0,
         "walk": 0
       },
       "gear": {
         "bone": "spine_03",
-        "longestM": 1.15,
-        "upDot": 1.0,
+        "longestM": 1.213,
+        "upDot": 0.94,
         "center": [
           0.0,
-          0.333,
-          1.431
-        ]
+          0.189,
+          1.311
+        ],
+        "bodyHeightM": 1.875,
+        "gapM": 0.017
       },
       "fixesApplied": [
-        "re-parented gear to spine_03 and stood it upright (radius 0.34m, yaw 90\u00b0, idle 26 / arms 26 / walk 21)"
+        "moved the bow to a back carry on spine_03 (0.06m off the back, tilt 20\u00b0, idle 0 / arms 0 / walk 0)"
       ],
       "renders": {
         "front": "try2-front.png",
         "side": "try2-side.png",
         "back": "try2-back.png"
       }
-    },
-    {
-      "try": 3,
-      "pass": false,
-      "issues": [
-        "Idle pose: bow intersects the body (14 triangle pairs, BVH overlap).",
-        "Arms-up pose: overlap grows to 14 triangle pairs."
-      ],
-      "poses": {
-        "idle": 14,
-        "armsUp": 14,
-        "walk": 0
-      },
-      "gear": {
-        "bone": "spine_03",
-        "longestM": 1.15,
-        "upDot": 1.0,
-        "center": [
-          0.032,
-          0.49,
-          1.431
-        ]
-      },
-      "fixesApplied": [
-        "re-parented gear to spine_03 and stood it upright (radius 0.34m, yaw 90\u00b0, idle 26 / arms 26 / walk 21)",
-        "offset gear 0.16m along the body normal (0.20, 0.98)"
-      ],
-      "renders": {
-        "front": "try3-front.png",
-        "side": "try3-side.png",
-        "back": "try3-back.png"
-      }
     }
   ],
-  "glb": null,
+  "glb": "equipped-pass.glb",
   "note": "Recorded headless Blender run. A live Vercel Sandbox run uses this same script."
 }

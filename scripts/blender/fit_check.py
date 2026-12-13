@@ -10,8 +10,14 @@ Checks, in the character's rest pose and in two extra poses:
   2. Gear bone, scale, and whether the bow's long axis is upright
   3. The same overlap after an arms-up pose and a walk frame
 
-On failure the script auto-fixes at most twice (push the gear out along the
-nearest body normal, then re-parent it to the back bone) and re-checks.
+Also: the gear must touch the body or rest within a few centimetres of it,
+a bow on a spine bone must sit behind the body, and gear length is judged
+against body height (0.35x to 0.8x). Rigs without a walk clip get a
+synthetic mid-stride pose.
+
+On failure the script auto-fixes at most twice (move the bow to a back carry
+on the spine, sized to the body, then nudge it out along the nearest body
+normal) and re-checks.
 A passing run writes equipped-pass.glb. A failing run writes needs-human and
 does not emit a shippable GLB.
 """
@@ -108,11 +114,49 @@ def is_gear(obj: bpy.types.Object) -> bool:
     )
 
 
+def helper_objects() -> set[str]:
+    """Importer helpers that are not part of the character: bone display shapes
+    (Blender's glTF importer adds a 2m "Icosphere") and anything it parks in
+    glTF_not_exported. Counting them as body made every placement overlap."""
+    names: set[str] = set()
+    for arm in bpy.data.objects:
+        if arm.type == "ARMATURE":
+            names.update(b.custom_shape.name for b in arm.pose.bones if b.custom_shape)
+    hidden = bpy.data.collections.get("glTF_not_exported")
+    if hidden:
+        names.update(obj.name for obj in hidden.objects)
+    for obj in bpy.data.objects:
+        # An older Equip wrote the shape out as a plain mesh; it has no rig link.
+        if (
+            obj.type == "MESH"
+            and obj.name.lower().startswith("icosphere")
+            and obj.parent is None
+            and not any(mod.type == "ARMATURE" for mod in obj.modifiers)
+        ):
+            names.add(obj.name)
+    return names
+
+
+def drop_helper_objects() -> None:
+    for arm in bpy.data.objects:
+        if arm.type == "ARMATURE":
+            for pose_bone in arm.pose.bones:
+                pose_bone.custom_shape = None
+    for name in helper_objects():
+        obj = bpy.data.objects.get(name)
+        if obj:
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+
 def body_meshes(gear: set[str]) -> list[bpy.types.Object]:
+    helpers = helper_objects()
     return [
         obj
         for obj in bpy.data.objects
-        if obj.type == "MESH" and obj.name not in gear and "greenwood" not in obj.name.lower()
+        if obj.type == "MESH"
+        and obj.name not in gear
+        and obj.name not in helpers
+        and "greenwood" not in obj.name.lower()
     ]
 
 
@@ -172,17 +216,73 @@ def clear_pose(armature: bpy.types.Object) -> None:
     bpy.context.view_layer.update()
 
 
+def rotate_bone_world(armature: bpy.types.Object, bone: bpy.types.PoseBone, rotation: Matrix) -> None:
+    """Rotate a pose bone about its head by a world-space rotation. Children follow.
+    Local Euler angles are not used: a bone's local Y is its own length axis, so
+    "rotate Y" only twists the limb, and X/Z mean different things per rig."""
+    to_arm = armature.matrix_world.to_3x3().normalized().inverted()
+    local = (to_arm @ rotation.to_3x3() @ to_arm.inverted()).to_4x4()
+    head = bone.matrix.to_translation()
+    bone.matrix = Matrix.Translation(head) @ local @ Matrix.Translation(-head) @ bone.matrix
+    bpy.context.view_layer.update()
+
+
+def bone_direction_world(armature: bpy.types.Object, bone: bpy.types.PoseBone) -> Vector:
+    world = armature.matrix_world.to_3x3()
+    return (world @ (bone.tail - bone.head)).normalized()
+
+
 def pose_arms_up(armature: bpy.types.Object) -> None:
+    """Both upper arms pointing overhead, slightly outward."""
     clear_pose(armature)
     for bone in armature.pose.bones:
-        name = bone.name
-        if not is_upperarm_bone(name):
+        if not is_upperarm_bone(bone.name):
             continue
-        bone.rotation_mode = "XYZ"
-        # Raise the upper arm. Sign differs by side; both go overhead.
-        lift = -2.4 if bone_side(name) == "l" else 2.4
-        bone.rotation_euler = Euler((0.0, lift, 0.0))
-    bpy.context.view_layer.update()
+        current = bone_direction_world(armature, bone)
+        target = Vector((current.x * 0.3, current.y * 0.3, 1.0)).normalized()
+        rotate_bone_world(armature, bone, current.rotation_difference(target).to_matrix())
+
+
+def is_thigh_bone(name: str) -> bool:
+    key = bone_key(name).replace("_", "").replace(".", "")
+    if "twist" in key or bone_side(name) is None:
+        return False
+    return "thigh" in key or "upleg" in key or "upperleg" in key
+
+
+def pose_stride(armature: bpy.types.Object) -> bool:
+    """Mid-stride pose for rigs that ship without a walk clip (LOAR rigs):
+    the right leg and left arm forward, the others back."""
+    clear_pose(armature)
+    facing = facing_direction(armature)
+    axis = facing.cross(Vector((0, 0, 1)))
+    if axis.length < 1e-6:
+        axis = Vector((1, 0, 0))
+    axis.normalize()
+    moved = False
+    for bone in armature.pose.bones:
+        side = bone_side(bone.name)
+        if is_thigh_bone(bone.name):
+            forward = side == "r"
+            angle = 0.55
+        elif is_upperarm_bone(bone.name):
+            forward = side == "l"
+            angle = 0.45
+        else:
+            continue
+        # Try both signs and keep the one that moves the limb toward the facing side.
+        rest_tip = (armature.matrix_world @ bone.tail).dot(facing)
+        best = None
+        for sign in (1, -1):
+            rotation = Matrix.Rotation(sign * angle, 4, axis)
+            head_w = armature.matrix_world @ bone.head
+            tip_w = head_w + rotation.to_3x3() @ (armature.matrix_world @ bone.tail - head_w)
+            gain = tip_w.dot(facing) - rest_tip
+            if best is None or (gain > best[0]) == forward:
+                best = (gain, rotation)
+        rotate_bone_world(armature, bone, best[1])
+        moved = True
+    return moved
 
 
 def pose_walk(armature: bpy.types.Object) -> str:
@@ -193,8 +293,10 @@ def pose_walk(armature: bpy.types.Object) -> str:
         if "walk" in lowered or "jog" in lowered:
             action = candidate
             break
-    if action is None or armature.animation_data is None and action is None:
-        return "no walk clip on this rig"
+    if action is None:
+        if pose_stride(armature):
+            return "synthetic stride, no walk clip on this rig"
+        return "no walk clip or leg bones on this rig"
     if armature.animation_data is None:
         armature.animation_data_create()
     armature.animation_data.action = action
@@ -204,7 +306,37 @@ def pose_walk(armature: bpy.types.Object) -> str:
     return action.name
 
 
+def facing_from_sides(armature: bpy.types.Object) -> Vector | None:
+    """Facing from the rig's own left/right bones: (left - right) x up points forward.
+    Works whatever axis the character was modelled along."""
+    pairs: dict[str, dict[str, Vector]] = {}
+    for bone in armature.pose.bones:
+        side = bone_side(bone.name)
+        if side is None:
+            continue
+        if is_hand_bone(bone.name):
+            kind = "hand"
+        elif is_upperarm_bone(bone.name):
+            kind = "upperarm"
+        elif is_thigh_bone(bone.name):
+            kind = "thigh"
+        else:
+            continue
+        pairs.setdefault(kind, {})[side] = armature.matrix_world @ bone.head
+    lateral = Vector()
+    for sides in pairs.values():
+        if "l" in sides and "r" in sides:
+            lateral += sides["l"] - sides["r"]
+    lateral.z = 0
+    if lateral.length < 0.02:
+        return None
+    return lateral.normalized().cross(Vector((0, 0, 1))).normalized()
+
+
 def facing_direction(armature: bpy.types.Object) -> Vector:
+    from_sides = facing_from_sides(armature)
+    if from_sides is not None:
+        return from_sides
     eyes = next(
         (obj for obj in bpy.data.objects if obj.type == "MESH" and "eye" in obj.name.lower()),
         None,
@@ -322,6 +454,16 @@ def pose_score(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature:
     return idle, arms, walk
 
 
+def back_carry_matrix(facing: Vector, tilt: float, center: Vector, scale: Vector) -> Matrix:
+    """Bow flat against the back: limbs up (tilted across the back), curve
+    sideways, thickness along the facing direction."""
+    up = Vector((0, 0, 1))
+    lateral = facing.cross(up).normalized()
+    basis = Matrix((lateral, facing, up)).transposed()
+    basis = Matrix.Rotation(tilt, 3, facing) @ basis
+    return Matrix.Translation(center) @ basis.to_4x4() @ Matrix.Diagonal((*scale, 1.0))
+
+
 def reparent_upright(gear: bpy.types.Object, armature: bpy.types.Object, bodies: list[bpy.types.Object]) -> str:
     bone_name = next(
         (name for name in BACK_BONES if name in armature.data.bones),
@@ -330,26 +472,40 @@ def reparent_upright(gear: bpy.types.Object, armature: bpy.types.Object, bodies:
     if bone_name is None:
         return "no back bone to re-parent to"
     clear_pose(armature)
-    bone_matrix = armature.matrix_world @ armature.pose.bones[bone_name].matrix
-    origin = bone_matrix.to_translation()
+    facing = facing_direction(armature)
+    back = -facing
+    low, high = body_bounds(bodies)
+    height = max(high.z - low.z, 0.5)
+    # Resize the bow to the body as part of the move: 0.62 x body height.
+    length = max(gear_metrics(gear)["longestM"], 1e-3)
+    scale = gear.matrix_world.to_scale() * (0.62 * height / length)
+    spine = (armature.matrix_world @ armature.pose.bones[bone_name].matrix).to_translation()
+    tree = combined_body_bvh(bodies)
+    # Find the back surface behind the spine bone: cast from outside toward the spine.
+    probe = spine + back * height
+    hit, _normal, _index, _dist = tree.ray_cast(probe, -back, height * 2)
+    surface = hit if hit is not None else spine + back * 0.12 * height
     best_key = None
     best_matrix = None
     best_note = ""
-    for radius in (0.22, 0.34):
-        for step in range(8):
-            angle = step * math.tau / 8
-            offset = Vector((math.cos(angle) * radius, math.sin(angle) * radius, 0.12))
-            matrix = Matrix.Translation(origin + offset) @ Euler((0, 0, angle), "XYZ").to_matrix().to_4x4()
+    clearances = [height * k for k in (0.015, 0.03, 0.05, 0.075, 0.1)]
+    tilts = [math.radians(d) for d in (20, -20, 0, 32, -32)]
+    for clearance in clearances:
+        for tilt in tilts:
+            center = Vector((surface.x, surface.y, spine.z)) + back * clearance
+            matrix = back_carry_matrix(facing, tilt, center, scale)
+            # Score it attached to the back bone, so the bow follows the body in each pose.
             gear.parent = None
             gear.matrix_world = matrix
             bpy.context.view_layer.update()
+            parent_keep_world(gear, armature, bone_name)
             idle, arms, walk = pose_score(gear, bodies, armature)
             key = max(idle, arms, walk)
             if best_key is None or key < best_key:
                 best_key = key
                 best_matrix = matrix.copy()
                 best_note = (
-                    f"radius {radius:.2f}m, yaw {math.degrees(angle):.0f}°, "
+                    f"{clearance:.2f}m off the back, tilt {math.degrees(tilt):.0f}°, "
                     f"idle {idle} / arms {arms} / walk {walk}"
                 )
             if key == 0:
@@ -360,7 +516,22 @@ def reparent_upright(gear: bpy.types.Object, armature: bpy.types.Object, bodies:
     gear.matrix_world = best_matrix
     bpy.context.view_layer.update()
     parent_keep_world(gear, armature, bone_name)
-    return f"re-parented gear to {bone_name} and stood it upright ({best_note})"
+    return f"moved the bow to a back carry on {bone_name} ({best_note})"
+
+
+def body_gap(gear: bpy.types.Object, bodies: list[bpy.types.Object]) -> float:
+    """Closest distance from the gear to the body, in metres (0 when touching)."""
+    tree = combined_body_bvh(bodies)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = gear.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    best = 1e9
+    for vert in mesh.vertices:
+        found = tree.find_nearest(evaluated.matrix_world @ vert.co)
+        if found[0] is not None:
+            best = min(best, found[3])
+    evaluated.to_mesh_clear()
+    return best
 
 
 def evaluate(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature: bpy.types.Object) -> dict:
@@ -377,8 +548,25 @@ def evaluate(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature: b
         issues.append(
             f"Gear bone is {bone or 'unparented'}; a bow belongs on a hand or a spine bone."
         )
-    if not (0.55 <= metrics["longestM"] <= 1.45):
-        issues.append(f"Gear length is {metrics['longestM']}m; expected a bow between 0.55m and 1.45m.")
+    low, high = body_bounds(bodies)
+    height = max(high.z - low.z, 0.5)
+    ratio = metrics["longestM"] / height
+    metrics["bodyHeightM"] = round(height, 3)
+    if not (0.35 <= ratio <= 0.8):
+        issues.append(
+            f"Gear length is {metrics['longestM']}m on a {height:.2f}m body ({ratio:.2f}x); "
+            "expected a bow between 0.35x and 0.8x the body height."
+        )
+    gap = body_gap(gear, bodies)
+    metrics["gapM"] = round(gap, 3)
+    if gap > max(0.05, 0.035 * height):
+        issues.append(f"Bow floats {gap:.2f}m away from the body; it should rest against the back or sit in the hand.")
+    if is_back_bone(bone):
+        facing = facing_direction(armature)
+        center = Vector(metrics["center"])
+        spine = (armature.matrix_world @ armature.pose.bones[bone].matrix).to_translation()
+        if (center - spine).dot(facing) > 0:
+            issues.append("Bow on a spine bone sits in front of the body, not on the back.")
     if metrics["upDot"] < 0.75 and is_back_bone(bone):
         issues.append(f"Bow on the back is not upright (vertical alignment {metrics['upDot']}).")
     if is_hand_bone(bone) and rest > 0:
@@ -396,7 +584,7 @@ def evaluate(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature: b
     if walk:
         clip = walk_name if isinstance(walk_name, str) else "walk"
         issues.append(f"Walk frame ({clip}): overlap is {walk} triangle pairs.")
-    elif isinstance(walk_name, str) and walk_name.startswith("no "):
+    if isinstance(walk_name, str) and walk_name.startswith("no "):
         issues.append("Walk clip missing, so the movement check could not run.")
 
     clear_pose(armature)
@@ -405,6 +593,7 @@ def evaluate(gear: bpy.types.Object, bodies: list[bpy.types.Object], armature: b
 
 
 def export_glb(path: Path) -> None:
+    drop_helper_objects()
     bpy.ops.export_scene.gltf(
         filepath=str(path),
         export_format="GLB",
@@ -452,7 +641,8 @@ def main() -> None:
         if attempt_index == 0:
             fixes.append(reparent_upright(gear, armature, bodies))
         else:
-            fixes.append(push_out(gear, bodies, 0.16))
+            low, high = body_bounds(bodies)
+            fixes.append(push_out(gear, bodies, 0.03 * max(high.z - low.z, 0.5)))
             if gear.parent_type == "BONE":
                 parent_keep_world(gear, armature, gear.parent_bone)
 

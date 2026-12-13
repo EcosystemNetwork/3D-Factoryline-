@@ -69,6 +69,61 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
   jobsRef.current = jobs;
   const runRef = useRef<AbortController | null>(null);
 
+  // Restore the queue after a refresh. Runs after hydration so server and client render match.
+  const [restored, setRestored] = useState(false);
+  useEffect(() => {
+    const saved = loadBoard(backlog);
+    if (saved) {
+      setJobs(saved.jobs);
+      setFit(saved.fit);
+      setResults(saved.results);
+      setBackends(saved.backends);
+      setSampleIds(saved.sampleIds ? new Set(saved.sampleIds) : null);
+      setSampleSummary(saved.sampleSummary);
+      setSampleRunning(saved.sampleRunning);
+      setSampleSize(Math.min(saved.sampleSize, sampleMax));
+      setActive(saved.active);
+      if (saved.interrupted.length) {
+        setLiveLog([
+          `Page reloaded during a run. ${saved.interrupted.length} sandbox result(s) were not received and are marked Needs human: ${saved.interrupted.join(", ")}. The queue resumed.`,
+        ]);
+      } else if (saved.active) {
+        setLiveLog(["Page reloaded. The queue resumed where it was."]);
+      }
+    }
+    setRestored(true);
+    // Only on mount: later backlog changes come with a full page load anyway.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!restored) return;
+    saveBoard({
+      jobs,
+      fit,
+      results,
+      backends,
+      sampleIds: sampleIds ? [...sampleIds] : null,
+      sampleSummary,
+      sampleRunning,
+      sampleSize,
+      active,
+    });
+  }, [restored, jobs, fit, results, backends, sampleIds, sampleSummary, sampleRunning, sampleSize, active]);
+
+  function clearBoard() {
+    stop();
+    window.localStorage.removeItem(BOARD_KEY);
+    setJobs(seedJobs(backlog));
+    setFit({});
+    setResults({});
+    setBackends({});
+    setSampleIds(null);
+    setSampleSummary(null);
+    setSampleRunning(false);
+    setLiveLog([]);
+  }
+
   useEffect(() => {
     fetch("/fitcheck/wren/report.json")
       .then((response) => response.json())
@@ -273,6 +328,9 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
           <button className="ghost" type="button" onClick={stop} disabled={!active && !runRef.current}>
             Stop
           </button>
+          <button className="ghost" type="button" onClick={clearBoard} title="The board is saved in this browser and survives a refresh. This clears it back to the LOAR backlog.">
+            Reset board
+          </button>
         </div>
       </section>
       <div className="chips">
@@ -350,6 +408,84 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
       </section>
     </>
   );
+}
+
+const BOARD_KEY = "factoryline.board.v1";
+
+type SavedBoard = {
+  jobs: QueueJob[];
+  fit: Record<string, FitOutcome>;
+  results: Record<string, SandboxResult>;
+  backends: Record<string, string>;
+  sampleIds: string[] | null;
+  sampleSummary: string | null;
+  sampleRunning: boolean;
+  sampleSize: number;
+  active: boolean;
+};
+
+/** Saves the board; drops render images first if the browser's storage is full. */
+function saveBoard(board: SavedBoard) {
+  try {
+    window.localStorage.setItem(BOARD_KEY, JSON.stringify(board));
+  } catch {
+    const lean = Object.fromEntries(Object.entries(board.results).map(([id, result]) => [id, { ...result, renders: null }]));
+    try {
+      window.localStorage.setItem(BOARD_KEY, JSON.stringify({ ...board, results: lean }));
+    } catch {
+      // Storage unavailable (private mode or full). The board still works; it just won't survive a refresh.
+    }
+  }
+}
+
+/**
+ * Loads a saved board and lines it up with the current backlog: jobs that left the backlog
+ * are dropped, new ones are queued, typed prompts are kept. A sandbox that was still running
+ * when the page closed cannot report back to this tab, so it becomes an error (Needs human).
+ */
+function loadBoard(backlog: Backlog): (SavedBoard & { interrupted: string[] }) | null {
+  let saved: SavedBoard;
+  try {
+    const raw = window.localStorage.getItem(BOARD_KEY);
+    if (!raw) return null;
+    saved = JSON.parse(raw) as SavedBoard;
+    if (!Array.isArray(saved.jobs)) return null;
+  } catch {
+    return null;
+  }
+  const byId = new Map(saved.jobs.map((job) => [job.id, job]));
+  const fresh = seedJobs(backlog);
+  const prompts = saved.jobs.filter((job) => job.id.startsWith("prompt-"));
+  const jobs = [...prompts, ...fresh.map((job) => {
+    const old = byId.get(job.id);
+    return old ? { ...job, status: old.status, stageIndex: old.stageIndex, fitSeen: old.fitSeen, hold: old.hold } : job;
+  })];
+  const ids = new Set(jobs.map((job) => job.id));
+  const interrupted: string[] = [];
+  const fit: Record<string, FitOutcome> = {};
+  for (const [id, outcome] of Object.entries(saved.fit ?? {})) {
+    if (!ids.has(id)) continue;
+    if (outcome.state === "running") {
+      fit[id] = { state: "error", detail: "Page reloaded while this sandbox ran; its result never reached this tab. Run it again." };
+      interrupted.push(jobs.find((job) => job.id === id)?.name ?? id);
+    } else {
+      fit[id] = outcome;
+    }
+  }
+  const backends = { ...(saved.backends ?? {}) };
+  for (const name of interrupted) {
+    const id = jobs.find((job) => job.name === name)?.id;
+    if (id) backends[id] = "Vercel Sandbox result lost on reload";
+  }
+  return {
+    ...saved,
+    jobs,
+    fit,
+    backends,
+    results: saved.results ?? {},
+    sampleIds: saved.sampleIds?.filter((id) => ids.has(id)) ?? null,
+    interrupted,
+  };
 }
 
 type SandboxResult = {

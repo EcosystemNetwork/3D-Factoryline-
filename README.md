@@ -13,7 +13,7 @@ Greenwood’s outlaws already live in LOAR, and most of them still need a body o
 1. Open the board. Say the cards came from LOAR’s public `entities.list` for Greenwood, not from a typed prompt. Point at **Running 0 / queued …**.
 2. Leave MAX_CONCURRENCY at 10 (the Hobby sandbox cap) and point at the Tripo lane, which stays at 2 even when ten jobs are running.
 3. Press **Run all backlog**. Ten jobs start. Model jobs take the Tripo lane. Gear jobs take the other sandbox slots. The rest stay queued.
-4. Select Wren Ashby. Her fit-check card shows the recorded Blender contact sheets: the bow clips, two auto-fix tries still overlap, and the card ends **Needs human**. She is not shipped.
+4. Select Wren Ashby. Her fit-check card shows the recorded Blender contact sheets: the bow clips through her torso in the hand, the first auto-fix moves it to a back carry, and the card ends **Passed**. Ship opens for her.
 5. The typed prompt under the queue is optional. It only adds another demo card.
 
 ## How it uses Vercel and Factory
@@ -35,7 +35,7 @@ Greenwood’s outlaws already live in LOAR, and most of them still need a body o
 3. The same overlap in an arms-up pose and a walk frame.
 4. Front, side, and back renders.
 
-On failure it auto-fixes at most twice (re-parent onto `spine_03`, then push along the body normal) and re-checks. The recorded Wren run still overlaps, so `ship` is false. That report is `public/fitcheck/wren/report.json`. It is a real Blender run, not a live Sandbox call.
+On failure it auto-fixes at most twice (move the bow to a back carry on `spine_03`, then nudge it along the body normal) and re-checks. Wren fails in the hand on try 1 and passes on try 2 with zero overlap in every pose, so `ship` is true. The recorded report is `public/fitcheck/wren/report.json`.
 
 The mesh is a CC0 Quaternius ranger used because Wren has no LOAR model yet. See CREDITS.md.
 

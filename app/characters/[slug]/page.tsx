@@ -14,10 +14,10 @@ type Attempt = {
   poses: Record<string, number>;
   fixesApplied: string[];
   renders: { front: string; side: string; back: string };
-  gear: { bone: string | null; longestM: number };
+  gear: { bone: string | null; longestM: number; bodyHeightM?: number; gapM?: number };
 };
 
-type Report = { pass: boolean; note: string; attempts: Attempt[] };
+type Report = { pass: boolean; note: string; glb?: string | null; attempts: Attempt[] };
 
 export default async function CharacterPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
@@ -49,8 +49,19 @@ async function WrenPage() {
   const checks = last
     ? [
         { name: "Idle overlap", detail: `${last.poses.idle ?? 0} triangle pairs`, pass: (last.poses.idle ?? 0) === 0 },
-        { name: "Gear on a hand or back bone", detail: last.gear.bone ?? "unparented", pass: ["hand_r", "hand_l", "spine_02", "spine_03"].includes(last.gear.bone ?? "") },
-        { name: "Gear scale", detail: `${last.gear.longestM}m`, pass: last.gear.longestM >= 0.55 && last.gear.longestM <= 1.45 },
+        { name: "Gear on a hand or back bone", detail: last.gear.bone ?? "unparented", pass: !last.issues.some((issue) => issue.startsWith("Gear bone") || issue.includes("in front of the body")) && Boolean(last.gear.bone) },
+        {
+          name: "Gear scale",
+          detail: last.gear.bodyHeightM
+            ? `${last.gear.longestM}m on a ${last.gear.bodyHeightM}m body (${(last.gear.longestM / last.gear.bodyHeightM).toFixed(2)}x)`
+            : `${last.gear.longestM}m`,
+          pass: !last.issues.some((issue) => issue.startsWith("Gear length")),
+        },
+        {
+          name: "Rests against the body",
+          detail: last.gear.gapM === undefined ? "not measured" : `${Math.round(last.gear.gapM * 100)}cm gap`,
+          pass: !last.issues.some((issue) => issue.includes("floats")),
+        },
         { name: "Arms-up pose", detail: `${last.poses.armsUp ?? 0} triangle pairs`, pass: (last.poses.armsUp ?? 0) === 0 },
         { name: "Walk pose", detail: `${last.poses.walk ?? 0} triangle pairs`, pass: (last.poses.walk ?? 0) === 0 },
       ]
@@ -68,7 +79,7 @@ async function WrenPage() {
       <div className="fit-grid">
         <div>
           <CharacterStage
-            src="/models/wren-under-test.glb"
+            src={report.pass && report.glb ? `/fitcheck/wren/${report.glb}` : "/models/wren-under-test.glb"}
             label={report.pass ? "Stand-in that passed fit check." : "Mesh under test. Fit check did not pass, so this is not shipped."}
           />
           {last ? (

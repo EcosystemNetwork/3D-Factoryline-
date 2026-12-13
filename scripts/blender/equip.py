@@ -179,12 +179,14 @@ def bone_world(armature, bone_name: str) -> Matrix:
 
 def place_on_bone(obj, armature, bone_name: str, gear: str) -> None:
     world = bone_world(armature, bone_name)
+    # Keep the size set before placement; the bone matrix below carries no scale.
+    size = Matrix.Diagonal((*obj.scale, 1.0))
     if gear == "bow":
         # Sit the grip in the palm and let the limbs run along the forearm.
         local = Matrix.Translation((0.02, 0.04, 0.02)) @ Euler((math.radians(80), math.radians(10), math.radians(90)), "XYZ").to_matrix().to_4x4()
     else:
         local = Matrix.Translation((0.0, 0.08, 0.02)) @ Euler((math.radians(90), 0, math.radians(20)), "XYZ").to_matrix().to_4x4()
-    obj.matrix_world = world @ local
+    obj.matrix_world = world.normalized() @ local @ size
     bpy.context.view_layer.update()
     preserved = obj.matrix_world.copy()
     obj.parent = armature
@@ -220,7 +222,33 @@ def frame_camera(path: str) -> None:
     bpy.ops.render.render(write_still=True)
 
 
+def drop_helper_objects() -> None:
+    """Remove importer helpers (bone display shapes such as "Icosphere") so they
+    are not exported as real meshes and later mistaken for the body."""
+    shapes = set()
+    for arm in bpy.data.objects:
+        if arm.type != "ARMATURE":
+            continue
+        for pose_bone in arm.pose.bones:
+            if pose_bone.custom_shape:
+                shapes.add(pose_bone.custom_shape)
+                pose_bone.custom_shape = None
+    hidden = bpy.data.collections.get("glTF_not_exported")
+    if hidden:
+        shapes.update(hidden.objects)
+    for obj in shapes:
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+
+def drop_existing_gear() -> None:
+    """A character that was equipped before keeps one bow, not two."""
+    for obj in list(bpy.data.objects):
+        if obj.type == "MESH" and obj.name.startswith("Greenwood"):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+
 def export_glb(path: str) -> None:
+    drop_helper_objects()
     bpy.ops.export_scene.gltf(
         filepath=path,
         export_format="GLB",
@@ -235,11 +263,19 @@ def main() -> None:
     args = parse_args()
     clear_scene()
     bpy.ops.import_scene.gltf(filepath=args.character)
+    drop_helper_objects()
+    drop_existing_gear()
     armature = find_armature()
     bone = pick_bone(armature, args.gear, args.bone)
     print(f"GREENWOOD equip bone={bone} gear={args.gear}")
     if args.gear == "bow":
         prop = make_bow()
+        # Size the bow to the character: about 0.62 x body height (1.15m on a 1.85m body).
+        low, high = world_bbox()
+        height = max(high.z - low.z, 0.5)
+        scale = 0.62 * height / 1.15
+        prop.scale = (scale, scale, scale)
+        bpy.context.view_layer.update()
     else:
         if not args.weapon:
             raise SystemExit("--weapon is required when --gear sword")
