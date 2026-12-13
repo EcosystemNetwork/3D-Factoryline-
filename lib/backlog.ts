@@ -47,13 +47,18 @@ function toJob(entity: RawEntity): BacklogJob | null {
     gaps,
     wiki: `https://loar.fun/wiki/entity/${entity.id}`,
     description: (entity.description ?? "").slice(0, 280),
+    modelUrl: entity.metadata?.modelUrl || entity.metadata?.model3d?.glbUrl || entity.metadata?.puppet?.riggedModelUrl || null,
   };
 }
 
 async function readSnapshot(): Promise<Backlog> {
   const file = path.join(process.cwd(), "data", "loar-snapshot.json");
   const parsed = JSON.parse(await readFile(file, "utf8")) as Backlog;
-  return { ...parsed, source: "snapshot" };
+  return {
+    ...parsed,
+    source: "snapshot",
+    jobs: parsed.jobs.map((job) => ({ ...job, modelUrl: job.modelUrl ?? null })),
+  };
 }
 
 async function fetchLive(): Promise<Backlog> {

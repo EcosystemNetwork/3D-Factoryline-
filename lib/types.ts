@@ -10,6 +10,7 @@ export type BacklogJob = {
   gaps: Gap[];
   wiki: string | null;
   description: string;
+  modelUrl: string | null;
 };
 
 export type GearAsset = {

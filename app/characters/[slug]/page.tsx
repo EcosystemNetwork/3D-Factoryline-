@@ -3,29 +3,108 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { notFound } from "next/navigation";
 import { CharacterStage } from "@/components/CharacterStage";
+import { getBacklog } from "@/lib/backlog";
 
 export const dynamic = "force-dynamic";
 
+type Attempt = {
+  try: number;
+  pass: boolean;
+  issues: string[];
+  poses: Record<string, number>;
+  fixesApplied: string[];
+  renders: { front: string; side: string; back: string };
+  gear: { bone: string | null; longestM: number };
+};
+
+type Report = { pass: boolean; note: string; attempts: Attempt[] };
+
 export default async function CharacterPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
-  if (slug !== "wren-ashby") notFound();
-  const report = JSON.parse(await readFile(path.join(process.cwd(), "public", "fitcheck", "wren", "report.json"), "utf8")) as {
-    pass: boolean;
-    note: string;
-  };
+  if (slug === "wren-ashby") return <WrenPage />;
+  const backlog = await getBacklog();
+  const job = backlog.jobs.find((item) => item.id === slug);
+  if (!job) notFound();
   return (
-    <main className="shell">
-      <p className="eyebrow">Wren Ashby · CC0 stand-in</p>
-      <h1>{report.pass ? "Fit check passed" : "Not shipped"}</h1>
-      <p className="lede">
-        LOAR has no mesh for Wren yet. This viewer shows the Quaternius ranger used as the fit-check subject, with a bow
-        parented by scripts/blender/equip.py. {report.note}
-      </p>
-      <p><Link href="/">Queue</Link> · <Link href="/gallery">Gallery</Link> · <a href="https://loar.fun/wiki/entity/ec577529-7ed8-4d9e-9b99-25891941639b">Wren on LOAR</a></p>
-      <CharacterStage
-        src="/models/wren-under-test.glb"
-        label={report.pass ? "Passing stand-in, spinning." : "Mesh under test. Fit check did not pass, so this is not a shipped character."}
-      />
+    <main className="page">
+      <p className="kicker"><Link href="/">Board</Link></p>
+      <h1>{job.name}</h1>
+      <p>{job.bodyType ?? "Lore cast"} · {job.gaps.join(" · ")}</p>
+      <p style={{ color: "rgba(244,241,232,0.7)" }}>{job.description}</p>
+      {job.modelUrl ? (
+        <>
+          <CharacterStage src={`/api/loar/model?entityId=${job.id}`} label={`${job.name} LOAR model. Not fit-checked by this factory.`} />
+          <p><a className="gold" style={{ display: "inline-block", marginTop: 12 }} href={`/api/loar/model?entityId=${job.id}`}>Download GLB</a></p>
+        </>
+      ) : (
+        <p>LOAR has no GLB for this character yet, so there is nothing to ship.</p>
+      )}
+    </main>
+  );
+}
+
+async function WrenPage() {
+  const report = JSON.parse(await readFile(path.join(process.cwd(), "public", "fitcheck", "wren", "report.json"), "utf8")) as Report;
+  const last = report.attempts[report.attempts.length - 1];
+  const checks = last
+    ? [
+        { name: "Idle overlap", detail: `${last.poses.idle ?? 0} triangle pairs`, pass: (last.poses.idle ?? 0) === 0 },
+        { name: "Gear on a hand or back bone", detail: last.gear.bone ?? "unparented", pass: ["hand_r", "hand_l", "spine_02", "spine_03"].includes(last.gear.bone ?? "") },
+        { name: "Gear scale", detail: `${last.gear.longestM}m`, pass: last.gear.longestM >= 0.55 && last.gear.longestM <= 1.45 },
+        { name: "Arms-up pose", detail: `${last.poses.armsUp ?? 0} triangle pairs`, pass: (last.poses.armsUp ?? 0) === 0 },
+        { name: "Walk pose", detail: `${last.poses.walk ?? 0} triangle pairs`, pass: (last.poses.walk ?? 0) === 0 },
+      ]
+    : [];
+  const passed = checks.filter((check) => check.pass).length;
+  return (
+    <main className="page">
+      <p className="kicker">Stage {report.pass ? "6" : "5"} of 6 · Automated QA gate</p>
+      <p><Link href="/">← Board</Link></p>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 16, alignItems: "center" }}>
+        <h1>Wren Ashby <span className={report.pass ? "pill ok" : "pill human"}>{report.pass ? "Passed" : "Needs human"}</span></h1>
+        <p className="backend">local · recorded Blender fit check. Not a Vercel Sandbox id.</p>
+      </div>
+      <p>Ranger · Bow · Leather armor stand-in. {report.note}</p>
+      <div className="fit-grid">
+        <div>
+          <CharacterStage
+            src="/models/wren-under-test.glb"
+            label={report.pass ? "Stand-in that passed fit check." : "Mesh under test. Fit check did not pass, so this is not shipped."}
+          />
+          {last ? (
+            <div className="shots">
+              {(["front", "side", "back"] as const).map((view) => (
+                <figure key={view}>
+                  <img src={`/fitcheck/wren/${last.renders[view]}`} alt={`${view} render from the local Blender run`} />
+                  <figcaption>{view} · idle overlap {last.poses.idle ?? 0}</figcaption>
+                </figure>
+              ))}
+            </div>
+          ) : null}
+        </div>
+        <aside className="setup-card">
+          <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <h2>Fit Check</h2>
+            <span className="pill">{passed}/{checks.length} passed</span>
+          </div>
+          {checks.map((check) => (
+            <div key={check.name} className={check.pass ? "check pass" : "check fail"}>
+              <div>
+                <b>{check.name}</b>
+                <span>{check.detail}</span>
+              </div>
+              <strong>{check.pass ? "Pass" : "Fail"}</strong>
+            </div>
+          ))}
+          <p className="mono">Auto-fix attempts: {Math.max(0, report.attempts.length - 1)} / 2</p>
+          <ul>
+            {report.attempts.slice(1).map((attempt) => (
+              <li key={attempt.try}>Attempt {attempt.try - 1}: {attempt.fixesApplied.at(-1) ?? "no fix recorded"} — {attempt.pass ? "Passed" : "Failed"}</li>
+            ))}
+          </ul>
+          <p className="mono">{report.pass ? "Ship is allowed." : "Limit reached. Ship stays closed."}</p>
+        </aside>
+      </div>
     </main>
   );
 }
