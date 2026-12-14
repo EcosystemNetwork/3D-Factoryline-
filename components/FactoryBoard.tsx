@@ -72,7 +72,15 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
   // Restore the queue after a refresh. Runs after hydration so server and client render match.
   const [restored, setRestored] = useState(false);
   useEffect(() => {
-    const saved = loadBoard(backlog);
+    let cancelled = false;
+    (async () => {
+    const remote = await fetch("/api/board/state")
+      .then((response) => (response.ok ? response.json() : null))
+      .catch(() => null);
+    if (cancelled) return;
+    const saved = remote?.storage === "neon" && remote.state
+      ? applySaved(remote.state, backlog)
+      : loadBoard(backlog);
     if (saved) {
       setJobs(saved.jobs);
       setFit(saved.fit);
@@ -83,22 +91,30 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
       setSampleRunning(saved.sampleRunning);
       setSampleSize(Math.min(saved.sampleSize, sampleMax));
       setActive(saved.active);
+      const prior = saved.logSummary ?? [];
       if (saved.interrupted.length) {
         setLiveLog([
+          ...prior,
           `Page reloaded during a run. ${saved.interrupted.length} sandbox result(s) were not received and are marked Needs human: ${saved.interrupted.join(", ")}. The queue resumed.`,
-        ]);
+        ].slice(-40));
       } else if (saved.active) {
-        setLiveLog(["Page reloaded. The queue resumed where it was."]);
+        setLiveLog([...prior, "Page reloaded. The queue resumed where it was."].slice(-40));
+      } else if (prior.length) {
+        setLiveLog(prior);
       }
     }
     setRestored(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
     // Only on mount: later backlog changes come with a full page load anyway.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     if (!restored) return;
-    saveBoard({
+    const board = {
       jobs,
       fit,
       results,
@@ -108,8 +124,18 @@ export function FactoryBoard({ backlog, limits }: { backlog: Backlog; limits: Li
       sampleRunning,
       sampleSize,
       active,
-    });
-  }, [restored, jobs, fit, results, backends, sampleIds, sampleSummary, sampleRunning, sampleSize, active]);
+      logSummary: liveLog.slice(-40),
+    };
+    saveBoard(board);
+    const handle = window.setTimeout(() => {
+      void fetch("/api/board/state", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(board),
+      }).catch(() => undefined);
+    }, 800);
+    return () => window.clearTimeout(handle);
+  }, [restored, jobs, fit, results, backends, sampleIds, sampleSummary, sampleRunning, sampleSize, active, liveLog]);
 
   function clearBoard() {
     stop();
@@ -422,6 +448,7 @@ type SavedBoard = {
   sampleRunning: boolean;
   sampleSize: number;
   active: boolean;
+  logSummary?: string[];
 };
 
 /** Saves the board; drops render images first if the browser's storage is full. */
@@ -444,12 +471,20 @@ function saveBoard(board: SavedBoard) {
  * when the page closed cannot report back to this tab, so it becomes an error (Needs human).
  */
 function loadBoard(backlog: Backlog): (SavedBoard & { interrupted: string[] }) | null {
-  let saved: SavedBoard;
   try {
     const raw = window.localStorage.getItem(BOARD_KEY);
     if (!raw) return null;
-    saved = JSON.parse(raw) as SavedBoard;
-    if (!Array.isArray(saved.jobs)) return null;
+    return applySaved(JSON.parse(raw), backlog);
+  } catch {
+    return null;
+  }
+}
+
+function applySaved(raw: unknown, backlog: Backlog): (SavedBoard & { interrupted: string[] }) | null {
+  let saved: SavedBoard;
+  try {
+    saved = raw as SavedBoard;
+    if (!saved || !Array.isArray(saved.jobs)) return null;
   } catch {
     return null;
   }
